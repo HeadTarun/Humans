@@ -1,0 +1,15 @@
+From: Project Team <team@demo.example>
+Reply-To: team@demo.example
+Return-Path: <team@demo.example>
+To: presenter@demo.example
+Subject: Project rehearsal at 3 pm
+Date: Fri, 27 Nov 2026 05:30:00 +0000
+Message-ID: <mvp-routine@demo.example>
+Authentication-Results: mx.demo.example;
+    spf=pass smtp.mailfrom=demo.example;
+    dkim=pass header.d=demo.example;
+    dmarc=pass header.from=demo.example
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+
+Can we meet in the library at 3 pm to review the project?

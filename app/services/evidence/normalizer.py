@@ -320,9 +320,10 @@ def _hop_to_evidence(hop: ReceivedHop, hop_ids: list[str]) -> tuple[ReceivedHopE
     hop_id = str(uuid.uuid4())
     ip_indicators: list[IPIndicator] = []
     ip_ids_for_hop: list[str] = []
+    normalized = None
 
-    # Try to extract a sending IP from the raw_line
-    raw_ip_candidate = _extract_ip_from_string(hop.raw_line)
+    # A receiving server's IP is not evidence of the sending relay.
+    raw_ip_candidate = hop.from_ip
     if raw_ip_candidate:
         normalized, version, is_valid = _normalize_ip(raw_ip_candidate)
         ind_id = _make_ip_id(normalized) if normalized else _make_ip_id(raw_ip_candidate)
@@ -356,7 +357,7 @@ def _hop_to_evidence(hop: ReceivedHop, hop_ids: list[str]) -> tuple[ReceivedHopE
         raw_header=hop.raw_line,
         sending_hostname=hop.from_host,
         receiving_hostname=hop.by_host,
-        sending_ip=raw_ip_candidate if raw_ip_candidate else None,
+        sending_ip=normalized,
         timestamp=hop.timestamp,
         trust_level=TrustLevel.REPORTED,
         extraction_status=ExtractionStatus.OK,

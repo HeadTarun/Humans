@@ -25,11 +25,6 @@ class VirusTotalAdapter:
     def __init__(self, api_key: Optional[str] = None):
         self.api_key = api_key if api_key is not None else settings.VIRUSTOTAL_API_KEY
         self.base_url = "https://www.virustotal.com/api/v3"
-        self._client = httpx.AsyncClient(
-            headers={"x-apikey": self.api_key} if self.api_key else {},
-            timeout=10.0
-        )
-        
     def _parse_verdict(self, stats: dict[str, int]) -> ThreatIntelVerdict:
         malicious = stats.get("malicious", 0)
         suspicious = stats.get("suspicious", 0)
@@ -48,7 +43,8 @@ class VirusTotalAdapter:
         if not self.api_key:
             raise RuntimeError("PROVIDER_NOT_CONFIGURED")
         try:
-            resp = await self._client.get(f"{self.base_url}/{endpoint}")
+            async with httpx.AsyncClient(headers={"x-apikey": self.api_key}, timeout=10) as client:
+                resp = await client.get(f"{self.base_url}/{endpoint}")
             if resp.status_code == 404:
                 return ProviderResult(provider_name="VirusTotal", indicator_value=indicator,
                                       indicator_type=indicator_type, verdict=ThreatIntelVerdict.UNKNOWN,
@@ -73,7 +69,7 @@ class VirusTotalAdapter:
         except RuntimeError:
             raise
         except (httpx.HTTPError, ValueError, TypeError) as exc:
-            logger.warning("VirusTotal lookup failed for %s: %s", indicator, type(exc).__name__)
+            logger.warning("VirusTotal lookup failed: %s", type(exc).__name__)
             raise RuntimeError("PROVIDER_UNAVAILABLE") from exc
 
     async def lookup_url(self, url: str) -> ProviderResult:

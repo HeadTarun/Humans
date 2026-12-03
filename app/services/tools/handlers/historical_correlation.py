@@ -11,6 +11,8 @@ import logging
 import uuid
 from typing import Any
 
+from starlette.concurrency import run_in_threadpool
+
 from app.contracts.investigation import InvestigationState
 from app.contracts.tool import ToolExecutionRequest
 from app.contracts.evidence import EvidenceItem, EvidenceType, EvidenceCategory, TrustLevel, SourceType
@@ -39,10 +41,19 @@ async def handle(
         logger.info("DEMO_MODE: skipping historical correlation DB queries")
         return []
 
-    db = SessionLocal()
-    repo = HistoricalRepository(db)
+    return await run_in_threadpool(_load_correlations, state, package)
+
+
+def _load_correlations(state: InvestigationState, package: EmailEvidencePackage) -> list[dict[str, Any]]:
+    with SessionLocal() as db:
+        repo = HistoricalRepository(
+            db, history_tenant_id=state.history_tenant_id, history_user_id=state.history_user_id,
+        )
+        return correlate(repo, state.case_id, package)
+
+
+def correlate(repo: HistoricalRepository, case_id: str, package: EmailEvidencePackage) -> list[dict[str, Any]]:
     
-    case_id = state.case_id
     
     # 1. Collect all deterministic indicators we can query on
     indicators_to_check = []
@@ -167,7 +178,6 @@ async def handle(
         )
         evidence_items.append(ev.model_dump(mode="json"))
         
-    db.close()
     
     # The decision_engine accepts a list of dumped EvidenceItems 
     return evidence_items

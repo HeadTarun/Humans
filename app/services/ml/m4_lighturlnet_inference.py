@@ -69,9 +69,15 @@ class M4LightUrlNetInference:
                 _session = _manager.get_session(_model_path / "lighturlnet.onnx")
 
                 _inputs = _session.get_inputs()
-                _input_name = _inputs[0].name
                 if len(_inputs) != 1 or _inputs[0].type != "tensor(int64)":
                     raise ValueError(f"Model missing expected int64 input, got {_inputs}")
+                input_shape = _inputs[0].shape
+                training_length = _config.get("max_len")
+                if len(input_shape) != 2 or not isinstance(training_length, int) or training_length < 1:
+                    raise ValueError("URL model input or tokenizer configuration is invalid")
+                if isinstance(input_shape[1], int) and input_shape[1] != training_length:
+                    raise ValueError(f"URL model expects {input_shape[1]} tokens, tokenizer declares {training_length}")
+                _input_name = _inputs[0].name
                 _outputs = _session.get_outputs()
                 if len(_outputs) == 0 or _outputs[0].type != "tensor(float)":
                     raise ValueError("Model missing expected float output")
@@ -180,10 +186,7 @@ class M4LightUrlNetInference:
 
     def _encode_url(self, normalized_url: str):
         _np = self.__class__._NP
-        # The ONNX model requires a specific sequence length (e.g. 256), ignoring config.json
-        _max_len = self.__class__._SESSION.get_inputs()[0].shape[1]
-        if not isinstance(_max_len, int):
-            _max_len = 200
+        _max_len = self.__class__._CONFIG["max_len"]
         _ids = [self.__class__._CHAR2IDX.get(_char, 0) for _char in normalized_url[:_max_len]]
         if len(_ids) < _max_len:
             _ids.extend([0] * (_max_len - len(_ids)))

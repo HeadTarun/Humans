@@ -197,7 +197,7 @@ class M2IntentClassifier(BaseModule):
                     entities=_entities,
                     social_engineering_flags=_social_engineering_flags,
                 )
-            return self.build_output(
+            output = self.build_output(
                 intent_label=_intent_label,
                 intent_confidence=_intent_confidence,
                 entities=_entities,
@@ -205,6 +205,8 @@ class M2IntentClassifier(BaseModule):
                 social_engineering_flags=_social_engineering_flags,
                 language=input_data["language"],
             )
+            output["intent_source"] = "deterministic" if _before_guard != (_intent_label, _intent_confidence) else "onnx"
+            return output
         except Exception as exc:
             _error = M2ProcessingError(str(exc))
             # Preserve the M2_MODEL_UNAVAILABLE sentinel so the orchestrator
@@ -351,7 +353,7 @@ class M2IntentClassifier(BaseModule):
             return Path(_configured_path).expanduser()
             
         # Fallback 1: backend/ml_models/lightclassifier
-        _root_ml_models = Path.cwd() / "ml_models" / "lightclassifier"
+        _root_ml_models = Path(__file__).resolve().parents[3] / "ml_models" / "lightclassifier"
         if _root_ml_models.exists():
             return _root_ml_models
             

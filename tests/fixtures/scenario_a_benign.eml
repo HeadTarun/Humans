@@ -1,0 +1,25 @@
+From: newsletter@legit-company.com
+Reply-To: newsletter@legit-company.com
+To: user@example.com
+Subject: Your monthly account statement is ready
+Date: Mon, 28 Aug 2026 10:00:00 +0000
+Message-ID: <newsletter-001@legit-company.com>
+Authentication-Results: mx.example.com;
+    spf=pass smtp.mailfrom=legit-company.com;
+    dkim=pass header.d=legit-company.com;
+    dmarc=pass header.from=legit-company.com
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+
+Dear Customer,
+
+Your monthly account statement for August 2026 is now ready to view.
+
+Please log in to your account at https://legit-company.com/statements to access your statement.
+
+If you have any questions, please contact us at support@legit-company.com.
+
+Thank you for your business.
+
+Regards,
+The LegitCorp Team

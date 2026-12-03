@@ -1,26 +1,17 @@
-"""
-app/main.py
+"""FastAPI lifecycle, health probes and structured error handling."""
 
-FastAPI application entry point.
-
-Startup order:
-  1. Logging configured
-  2. DB schema initialised (create_all — idempotent)
-  3. ML models loaded into memory
-  4. Provider diagnostic logged
-
-Middleware stack (outermost → innermost):
-  RequestIDMiddleware  →  CORSMiddleware  →  routes
-
-Global exception handler catches any unhandled exception and returns a
-structured JSON error so raw tracebacks / SQL errors never reach clients.
-"""
-
+import asyncio
 import logging
 import uuid
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
+
+import httpx
 
 from fastapi import FastAPI, Request
+from starlette.concurrency import run_in_threadpool
+from sqlalchemy import text
+from app.api.uploads import RequestSizeLimit
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
@@ -31,39 +22,33 @@ from app.middleware.request_id import RequestIDMiddleware
 logger = logging.getLogger(__name__)
 
 
+class RedactGmailCallback(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.args, tuple) and len(record.args) == 5:
+            address, method, path, protocol, status = record.args
+            if isinstance(path, str) and path.startswith("/api/v1/integrations/gmail/oauth/callback?"):
+                record.args = (address, method, path.split("?", 1)[0], protocol, status)
+        return True
+
+
 # ---------------------------------------------------------------------------
 # Application lifespan
 # ---------------------------------------------------------------------------
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # 1. Provider diagnostics (logs warnings, never logs values)
-    from app.core.config import log_optional_provider_diagnostics
-    log_optional_provider_diagnostics()
+    from app.core.config import log_optional_provider_diagnostics, validate_runtime_configuration
+    from app.repositories.auth_accounts import initialize_accounts, initialize_signing_key
+    from app.repositories.db import init_db
 
-    # 2. Database initialisation — run ONCE at startup, not per-request.
-    #    Uses async engine when DATABASE_URL is asyncpg/aiosqlite;
-    #    falls back to the synchronous engine for other drivers.
-    try:
-        from app.repositories.async_persistence import (
-            ASYNC_PERSISTENCE_ENABLED,
-            init_async_db,
-        )
-        if ASYNC_PERSISTENCE_ENABLED:
-            await init_async_db()
-            logger.info("Async database schema initialised.")
-        else:
-            from app.repositories.db import init_db
-            init_db()
-            logger.info("Sync database schema initialised.")
-    except Exception as db_exc:
-        # Non-fatal at startup: log clearly and continue.
-        # Investigation results can still be computed; only persistence will fail.
-        logger.error(
-            "DATABASE_INIT_FAILED type=%s detail=%s — persistence unavailable",
-            type(db_exc).__name__,
-            db_exc,
-        )
+    validate_runtime_configuration()
+    log_optional_provider_diagnostics()
+    if settings.APP_ENV == "production":
+        await run_in_threadpool(check_migration_revision)
+    else:
+        await run_in_threadpool(init_db)
+        await run_in_threadpool(initialize_accounts)
+        await run_in_threadpool(initialize_signing_key)
 
     # 3. Eagerly load ML models so the first request is not slow.
     try:
@@ -89,8 +74,47 @@ async def lifespan(app: FastAPI):
     except Exception as exc:
         logger.error(f"ML model initialization failed: {exc}", exc_info=True)
 
-    yield
-    # Shutdown cleanup (add resource teardown here if needed)
+    from app.integrations.gmail_client import GmailClient
+    from app.services.gmail_service import GmailService, configured, enabled
+
+    app.state.gmail = None
+    if not configured():
+        if enabled():
+            logger.warning("Gmail integration settings are incomplete. The Gmail worker is disabled.")
+        yield
+        return
+
+    access_logger = logging.getLogger("uvicorn.access")
+    access_filter = RedactGmailCallback()
+    access_logger.addFilter(access_filter)
+    try:
+        async with httpx.AsyncClient(timeout=10, follow_redirects=False, trust_env=False) as client:
+            app.state.gmail = GmailService(GmailClient(client))
+            worker = asyncio.create_task(app.state.gmail.run())
+            try:
+                yield
+            finally:
+                worker.cancel()
+                with suppress(asyncio.CancelledError):
+                    await worker
+    finally:
+        access_logger.removeFilter(access_filter)
+
+
+def check_migration_revision() -> None:
+    from alembic.config import Config
+    from alembic.script import ScriptDirectory
+    from alembic.runtime.migration import MigrationContext
+    from pathlib import Path
+    from app.repositories.db import engine
+
+    config = Config(str(Path(__file__).resolve().parents[1] / "alembic.ini"))
+    config.set_main_option("script_location", str(Path(__file__).resolve().parent / "alembic"))
+    expected = set(ScriptDirectory.from_config(config).get_heads())
+    with engine.connect() as connection:
+        applied = set(MigrationContext.configure(connection).get_current_heads())
+    if expected != applied:
+        raise RuntimeError("Database schema is out of date. Run alembic upgrade head.")
 
 
 # ---------------------------------------------------------------------------
@@ -102,7 +126,7 @@ app = FastAPI(
     version="1.0.0",
     description=(
         "Adaptive, evidence-grounded email threat investigation. "
-        "All endpoints except /health require X-API-Key authentication."
+        "Protected endpoints require a bearer token or a configured service API key."
     ),
     lifespan=lifespan,
 )
@@ -112,7 +136,7 @@ app = FastAPI(
 # ---------------------------------------------------------------------------
 
 # 1. Request ID — outermost so every request/error has an ID
-app.add_middleware(RequestIDMiddleware)
+app.add_middleware(RequestSizeLimit)
 
 # 2. CORS — origins come from environment; never hardcoded to "*"
 app.add_middleware(
@@ -123,9 +147,18 @@ app.add_middleware(
     allow_headers=["Content-Type", "X-API-Key", "X-Request-ID", "Authorization"],
 )
 
+app.add_middleware(RequestIDMiddleware)
+
+
 # ---------------------------------------------------------------------------
 # Global exception handler
 # ---------------------------------------------------------------------------
+
+@app.exception_handler(RequestValidationError)
+async def validation_error(request: Request, error: RequestValidationError) -> JSONResponse:
+    details = [{key: item[key] for key in ("loc", "msg", "type")} for item in error.errors()]
+    return JSONResponse({"detail": details}, status_code=422)
+
 
 @app.exception_handler(Exception)
 async def global_exception_handler(request: Request, exc: Exception) -> JSONResponse:
@@ -146,7 +179,7 @@ async def global_exception_handler(request: Request, exc: Exception) -> JSONResp
         request.method,
         request.url.path,
         type(exc).__name__,
-        exc_info=True,  # full traceback in server logs only
+        exc_info=True,
     )
     return JSONResponse(
         status_code=500,
@@ -177,39 +210,23 @@ def liveness_probe():
     return {"status": "ok"}
 
 @app.get("/readyz", tags=["Health"])
-async def readiness_probe():
-    """Readiness probe checking DB connectivity and ML models."""
+def readiness_probe():
+    from app.repositories.db import SessionLocal
+    from app.services.ml.m2_intent_classifier import M2IntentClassifier
+    from app.services.ml.m4_lighturlnet_inference import M4LightUrlNetInference
+
     try:
-        from app.repositories.async_persistence import ASYNC_PERSISTENCE_ENABLED
-        if ASYNC_PERSISTENCE_ENABLED:
-            from app.repositories.async_persistence import get_async_session
-            async for session in get_async_session():
-                from sqlalchemy import text
-                await session.execute(text("SELECT 1"))
-                break
-        else:
-            from app.repositories.db import SessionLocal
-            from sqlalchemy import text
-            with SessionLocal() as db:
-                db.execute(text("SELECT 1"))
-                
-        # Check ML models
-        from app.services.ml.m2_intent_classifier import M2IntentClassifier
-        from app.services.ml.m4_lighturlnet_inference import M4LightUrlNetInference
-        
-        models_status = {
-            "M2IntentClassifier": M2IntentClassifier.is_available(),
-            "M4LightUrlNetInference": M4LightUrlNetInference.is_available()
-        }
-        
-        # If models are fundamentally missing, the demo is not ready
-        if not all(models_status.values()):
-            from fastapi import HTTPException
-            logger.error(f"Readiness probe failed, missing models: {models_status}")
-            raise HTTPException(status_code=503, detail=f"ML models unavailable: {models_status}")
-            
-        return {"status": "ready", "models": models_status}
-    except Exception as e:
-        logger.error(f"Readiness probe failed: {e}")
-        from fastapi import HTTPException
-        raise HTTPException(status_code=503, detail="Service unavailable")
+        with SessionLocal() as db:
+            db.execute(text("SELECT 1"))
+    except Exception:
+        logger.exception("Readiness database check failed")
+        return JSONResponse({"status": "unavailable"}, status_code=503)
+
+    models = {
+        "M2IntentClassifier": M2IntentClassifier.is_available(),
+        "M4LightUrlNetInference": M4LightUrlNetInference.is_available(),
+    }
+    available = all(models.values())
+    if settings.REQUIRE_ML_MODELS and not available:
+        return JSONResponse({"status": "unavailable", "models": models}, status_code=503)
+    return {"status": "ready" if available else "degraded", "models": models}

@@ -168,30 +168,33 @@ class ReportGenerator:
                 evidence_snapshot_hash=snapshot_hash
             )
             
-            reasoning = await self.groq.analyze(req)
-            
-            # Extract tokens if present in response
-            used_tokens = getattr(reasoning, "total_tokens", 0)
-            if used_tokens > 0:
-                new_cost = state.tool_cost_spent.model_copy(update={
-                    "llm_tokens": state.tool_cost_spent.llm_tokens + used_tokens
-                })
-                new_rem = state.budget_remaining.model_copy(update={
-                    "max_llm_tokens": max(0, state.budget_remaining.max_llm_tokens - used_tokens)
-                })
-                state = state.model_copy(update={"tool_cost_spent": new_cost, "budget_remaining": new_rem})
-                
-            # Enforce §25: validate referenced evidence
-            from app.contracts.groq import validate_referenced_evidence
             try:
-                validate_referenced_evidence(reasoning, all_evidence_ids)
-                narrative = reasoning.summary + "\n\nKey Points:\n"
-                for point in reasoning.reasoning_points:
-                    narrative += f"- {point}\n"
-                if analyst_question and reasoning.recommendation:
-                    narrative += f"\nAnswer: {reasoning.recommendation}"
-            except ValueError:
-                narrative = "WARNING: LLM generated invalid evidence references. Narrative disabled.\nFallback: " + _generate_fallback_explanation(state, ra)
+                reasoning = await self.groq.analyze(req)
+            except RuntimeError:
+                narrative = "Deterministic Fallback: " + _generate_fallback_explanation(state, ra)
+            else:
+                # Extract tokens if present in response
+                used_tokens = getattr(reasoning, "total_tokens", 0)
+                if used_tokens > 0:
+                    new_cost = state.tool_cost_spent.model_copy(update={
+                        "llm_tokens": state.tool_cost_spent.llm_tokens + used_tokens
+                    })
+                    new_rem = state.budget_remaining.model_copy(update={
+                        "max_llm_tokens": max(0, state.budget_remaining.max_llm_tokens - used_tokens)
+                    })
+                    state = state.model_copy(update={"tool_cost_spent": new_cost, "budget_remaining": new_rem})
+
+                # Enforce §25: validate referenced evidence
+                from app.contracts.groq import validate_referenced_evidence
+                try:
+                    validate_referenced_evidence(reasoning, all_evidence_ids)
+                    narrative = reasoning.summary + "\n\nKey Points:\n"
+                    for point in reasoning.reasoning_points:
+                        narrative += f"- {point}\n"
+                    if analyst_question and reasoning.recommendation:
+                        narrative += f"\nAnswer: {reasoning.recommendation}"
+                except ValueError:
+                    narrative = "WARNING: LLM generated invalid evidence references. Narrative disabled.\nFallback: " + _generate_fallback_explanation(state, ra)
         else:
             narrative = "Deterministic Fallback: " + _generate_fallback_explanation(state, ra)
             

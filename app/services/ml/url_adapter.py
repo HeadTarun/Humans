@@ -1,8 +1,5 @@
-import os
-import sys
-import uuid
 import time
-from typing import List, Optional
+from typing import Optional
 
 
 
@@ -26,12 +23,10 @@ class URLModelAdapter(BaseModelAdapter):
         self.is_loaded = False
         
     def load_model(self):
-        local_model_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", "ml_models", "lighturlnet"))
-        os.environ["M4_LIGHTURLNET_PATH"] = local_model_path
         try:
             self.inference = M4LightUrlNetInference()
             if not self.inference.is_available():
-                raise ModelFailureError("M4 model runtime unavailable (PyTorch/dependencies missing or weights not found)")
+                raise ModelFailureError("URL model unavailable: compatible ONNX weights and tokenizer are required")
             self.is_loaded = True
         except Exception as e:
             raise ModelFailureError(f"M4 load failed: {str(e)}")
@@ -101,6 +96,6 @@ class URLModelAdapter(BaseModelAdapter):
             # never match any entry in EVIDENCE_WEIGHTS and silently
             # contributed 0 to risk_score no matter how confident the
             # prediction was.
-            value=pred.label, calibration_status="calibrated",
+            value=pred.label, calibration_status="uncalibrated",
         )
 

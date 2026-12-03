@@ -28,8 +28,16 @@ from app.contracts.common import utcnow
 
 
 class HistoricalRepository:
-    def __init__(self, session: Session):
+    def __init__(
+        self,
+        session: Session,
+        *,
+        history_tenant_id: str = "default_tenant",
+        history_user_id: str | None = None,
+    ):
         self.session = session
+        self.history_tenant_id = history_tenant_id
+        self.history_user_id = history_user_id
 
     # ------------------------------------------------------------------
     # Case queries
@@ -167,19 +175,25 @@ class HistoricalRepository:
     def find_historical_indicators(
         self, indicator_type: str, indicator_value: str, current_case_id: str
     ) -> List[IndicatorModel]:
-        """Find indicator matches across all cases, excluding the current case (no tenant filter
-        here — cross-tenant correlation is intentionally scoped by tenant_id in find_related_cases)."""
-        stmt = select(IndicatorModel).where(
-            and_(
-                IndicatorModel.indicator_type == indicator_type,
-                IndicatorModel.indicator_value == indicator_value,
-                IndicatorModel.case_id != current_case_id,
-            )
+        """Find indicator matches in cases the investigation principal can access."""
+        stmt = select(IndicatorModel).join(CaseModel, CaseModel.case_id == IndicatorModel.case_id).where(
+            IndicatorModel.indicator_type.in_({
+                "EXACT_URL": ("EXACT_URL", "URL"),
+                "EXACT_IP": ("EXACT_IP", "IP", "RELAY"),
+                "EXACT_HASH": ("EXACT_HASH", "ATTACHMENT"),
+                "EXACT_DOMAIN": ("EXACT_DOMAIN", "DOMAIN"),
+            }.get(indicator_type, (indicator_type,))),
+            IndicatorModel.indicator_value == indicator_value,
+            IndicatorModel.case_id != current_case_id,
+            IndicatorModel.tenant_id == self.history_tenant_id,
+            CaseModel.tenant_id == self.history_tenant_id,
         )
+        if self.history_user_id is not None:
+            stmt = stmt.where(CaseModel.user_id == self.history_user_id)
         return list(self.session.execute(stmt).scalars().all())
 
     def find_related_cases(
-        self, case_id: str, tenant_id: str, limit: int = 10
+        self, case_id: str, tenant_id: str, limit: int = 10, *, user_id: str | None = None
     ) -> List[dict]:
         """
         Find cases in the same tenant that share indicators with case_id.
@@ -222,9 +236,9 @@ class HistoricalRepository:
 
         total = len(indicator_pairs)
         results = []
-        for rel_case_id, shared_iocs in list(shared.items())[:limit]:
+        for rel_case_id, shared_iocs in shared.items():
             rel_case = self.get_case(rel_case_id, tenant_id=tenant_id)
-            if rel_case is None:
+            if rel_case is None or (user_id is not None and rel_case.user_id != user_id):
                 continue
             results.append({
                 "related_case_id": rel_case_id,
@@ -236,7 +250,7 @@ class HistoricalRepository:
             })
 
         results.sort(key=lambda x: x["similarity_score"], reverse=True)
-        return results
+        return results[:limit]
 
     # ------------------------------------------------------------------
     # Persistence
@@ -333,6 +347,8 @@ class HistoricalRepository:
         audit_records: list,
         user_id: Optional[str] = None,
         tenant_id: str = "default_tenant",
+        original_case_id: str | None = None,
+        eml_sha256: str | None = None,
     ) -> None:
         """Persist one completed case atomically, including its audit chain and result summary."""
         try:
@@ -345,12 +361,17 @@ class HistoricalRepository:
                     tenant_id=tenant_id,
                     created_at=result.created_at,
                     status=result.status.value,
+                    original_case_id=original_case_id,
                 )
                 self.session.add(case)
+            elif case.tenant_id != tenant_id or case.user_id != user_id:
+                raise ValueError("Investigation identifier belongs to a different owner")
             case.status = result.status.value
             case.verdict = result.verdict.value
             case.risk_score = result.risk_score
             case.confidence = result.confidence
+            if eml_sha256 is not None:
+                case.eml_sha256 = eml_sha256
             if user_id is not None:
                 case.user_id = user_id
 
@@ -358,9 +379,13 @@ class HistoricalRepository:
                 existing = self.session.execute(
                     select(EvidenceModel).where(EvidenceModel.evidence_id == item.evidence_id)
                 ).scalar_one_or_none()
-                if existing:
-                    existing.raw_json = item.model_dump(mode="json")
-                else:
+                if item.case_id != result.investigation_id or (
+                    existing is not None and (
+                        existing.case_id != item.case_id or existing.tenant_id != tenant_id
+                    )
+                ):
+                    raise ValueError("Evidence does not belong to this investigation")
+                if existing is None:
                     self.session.add(EvidenceModel(
                         evidence_id=item.evidence_id,
                         case_id=item.case_id,
@@ -373,7 +398,7 @@ class HistoricalRepository:
                         annotations=[],
                         verification_state="UNVERIFIED",
                     ))
-                if item.related_entity:
+                if existing is None and item.related_entity and len(item.related_entity) <= 1024:
                     self.session.add(IndicatorModel(
                         indicator_type=item.category.value,
                         indicator_value=item.related_entity,

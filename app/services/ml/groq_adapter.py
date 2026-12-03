@@ -11,7 +11,6 @@ import logging
 from typing import Optional
 
 from groq import AsyncGroq
-from pydantic import ValidationError
 
 from app.contracts.groq import ReasoningInput, ReasoningOutput
 from app.core.config import settings
@@ -20,22 +19,12 @@ logger = logging.getLogger(__name__)
 
 class GroqAdapter:
     def __init__(self, api_key: Optional[str] = None):
-        # Always read from settings (backed by .env via pydantic_settings) — never os.environ directly
-        self.api_key = api_key or settings.GROQ_API_KEY
+        self.api_key = settings.GROQ_API_KEY if api_key is None else api_key
 
-        # Mock mode when no key is configured or running in pytest
-        import os
-        if not self.api_key or "pytest" in os.environ.get("PYTEST_CURRENT_TEST", ""):
-            self._client = None
-            self._mock_mode = True
-        else:
-            self._client = AsyncGroq(api_key=self.api_key)
-            self._mock_mode = False
-
-    async def analyze(self, request: ReasoningInput, model: str = "llama3-8b-8192") -> ReasoningOutput:
-        """
-        Sends the reasoning input to Groq and expects a JSON matching ReasoningOutput.
-        """
+    async def analyze(self, request: ReasoningInput, model: str | None = None) -> ReasoningOutput:
+        if not self.api_key:
+            raise RuntimeError("Groq provider is unavailable")
+        model = model or settings.GROQ_REASONING_MODEL
         # Cache Key Concept: case_id + snapshot_hash + task
         cache_key_str = f"{request.case_id}:{request.evidence_snapshot_hash}:{request.analyst_question or request.task}"
         
@@ -44,11 +33,6 @@ class GroqAdapter:
         cached = cache.get(cache_key_str)
         if cached:
             return ReasoningOutput.model_validate(cached)
-            
-        if self._mock_mode:
-            res = self._mock_analyze(request)
-            cache.set(cache_key_str, res.model_dump(mode="json"), ttl_seconds=3600)
-            return res
             
         system_prompt = (
             "You are a forensic cybersecurity analysis engine.\n"
@@ -91,16 +75,17 @@ class GroqAdapter:
         )
         
         try:
-            response = await self._client.chat.completions.create(
-                model=model,
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt}
-                ],
-                response_format={"type": "json_object"},
-                temperature=0.1
-            )
-            
+            async with AsyncGroq(api_key=self.api_key, timeout=settings.GROQ_REASONING_TIMEOUT_SECONDS) as client:
+                response = await client.chat.completions.create(
+                    model=model,
+                    messages=[
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_prompt}
+                    ],
+                    response_format={"type": "json_object"},
+                    temperature=0.1,
+                )
+
             raw_json = response.choices[0].message.content
             
             # Extract tokens if available
@@ -109,49 +94,11 @@ class GroqAdapter:
             
             # Pydantic parsing guarantees the schema
             res = ReasoningOutput.model_validate_json(raw_json)
-            res.total_tokens = total_tokens
+            res = res.model_copy(update={"total_tokens": total_tokens})
             
             cache.set(cache_key_str, res.model_dump(mode="json"), ttl_seconds=3600)
             return res
             
-        except ValidationError as e:
-            logger.error(f"Groq output validation failed: {e}")
-            # Fallback safe response
-            return ReasoningOutput(
-                summary="Analysis failed due to schema validation error from LLM.",
-                reasoning_points=["Schema mismatch"],
-                requested_action="EXPLANATION_ONLY",
-                referenced_evidence_ids=[],
-                uncertainty=1.0,
-                recommendation="Manual review required. LLM failed to produce valid response.",
-                safety_flags=["schema_validation_error"]
-            )
-        except Exception as e:
-            logger.error(f"Groq API error: {e}")
-            return self._mock_analyze(request)
-
-    def _mock_analyze(self, request: ReasoningInput) -> ReasoningOutput:
-        """Fallback mock for tests or missing API keys."""
-        all_items = (
-            request.evidence_snapshot.facts +
-            request.evidence_snapshot.heuristics +
-            request.evidence_snapshot.ml_signals +
-            request.evidence_snapshot.threat_intelligence +
-            request.evidence_snapshot.historical_evidence +
-            request.evidence_snapshot.inferences +
-            request.evidence_snapshot.untrusted_email_content
-        )
-        known_ids = [e.get("evidence_id") for e in all_items if isinstance(e, dict) and "evidence_id" in e]
-        
-        num_evidence = len(all_items)
-        
-        # In tests we want this exact string format for some assertions maybe
-        return ReasoningOutput(
-            summary=f"Mock analysis for case {request.case_id}. Task: {request.task}",
-            reasoning_points=["Mock analysis triggered", f"Evaluated {num_evidence} pieces of evidence"],
-            requested_action="NO_ACTION",
-            referenced_evidence_ids=known_ids[:3], # reference up to 3 valid ids
-            uncertainty=0.1,
-            recommendation="Proceed with standard operating procedure.",
-            safety_flags=[]
-        )
+        except Exception as exc:
+            logger.warning("Groq analysis unavailable: %s", type(exc).__name__)
+            raise RuntimeError("Groq provider could not produce a valid result") from exc

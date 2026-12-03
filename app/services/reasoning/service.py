@@ -17,10 +17,13 @@ MVP rule: The reasoning service has ZERO tool authority.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import time
 import uuid
 from typing import Optional, Union
+
+from cachetools import TTLCache
 
 from app.contracts.reasoning import (
     ReasoningEvidenceSnapshot,
@@ -66,7 +69,7 @@ class ReasoningService:
         self._max_tokens = max_tokens or settings.GROQ_REASONING_MAX_TOKENS
         self._validator = ReasoningValidator()
         self._llm = None  # Lazy initialization
-        self._cache: dict[str, dict] = {}  # Simple in-memory cache
+        self._cache: TTLCache[str, dict] = TTLCache(maxsize=512, ttl=3600)
 
     def _get_llm(self):
         """Lazily initialize the ChatGroq LLM with structured output.
@@ -126,7 +129,9 @@ class ReasoningService:
 
         # Check cache
         snapshot_hash = snapshot.compute_hash()
-        cache_key = f"{snapshot.case_id}:{snapshot_hash}"
+        normalized_question = " ".join((snapshot.user_query or "").casefold().split())
+        question_hash = hashlib.sha256(normalized_question.encode()).hexdigest()
+        cache_key = f"{snapshot.case_id}:{snapshot_hash}:{question_hash}"
         cached = self._cache.get(cache_key)
         if cached is not None:
             try:

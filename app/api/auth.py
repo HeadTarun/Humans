@@ -21,7 +21,10 @@ Dual-auth (accept either):
 from __future__ import annotations
 
 import time
-from typing import Optional, Union
+from secrets import compare_digest
+from typing import Optional
+
+from cachetools import TTLCache
 
 from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import APIKeyHeader
@@ -34,28 +37,22 @@ api_key_header = APIKeyHeader(name=API_KEY_NAME, auto_error=False)
 # Simple in-memory rate limiter (e.g. 10 requests per minute per IP)
 RATE_LIMIT = 10
 RATE_LIMIT_WINDOW = 60
-_rate_limits: dict = {}
+_rate_limits: TTLCache[str, list[float]] = TTLCache(maxsize=10_000, ttl=RATE_LIMIT_WINDOW)
 
 
-def check_rate_limit(request: Request) -> None:
-    client_ip = request.client.host if request.client else "unknown"
-    current_time = time.time()
-
-    if client_ip not in _rate_limits:
-        _rate_limits[client_ip] = []
-
-    # Clean up old requests
-    _rate_limits[client_ip] = [
-        t for t in _rate_limits[client_ip] if current_time - t < RATE_LIMIT_WINDOW
-    ]
-
-    if len(_rate_limits[client_ip]) >= RATE_LIMIT:
+def check_rate_limit(
+    request: Request, *, scope: str | None = None, principal: str | None = None, limit: int = RATE_LIMIT,
+) -> None:
+    client = principal or (request.client.host if request.client else "unknown")
+    key = f"{scope}:{client}" if scope else client
+    now = time.monotonic()
+    recent = [timestamp for timestamp in _rate_limits.get(key, []) if now - timestamp < RATE_LIMIT_WINDOW]
+    if len(recent) >= limit:
+        wait = max(1, int(RATE_LIMIT_WINDOW - (now - recent[0])) + 1)
         raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail="Rate limit exceeded",
+            status_code=429, detail="Rate limit exceeded", headers={"Retry-After": str(wait)},
         )
-
-    _rate_limits[client_ip].append(current_time)
+    _rate_limits[key] = [*recent, now]
 
 
 # ---------------------------------------------------------------------------
@@ -74,7 +71,7 @@ async def verify_api_key(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="API Key is missing",
         )
-    if api_key != settings.SECRET_KEY:
+    if not compare_digest(api_key.encode(), settings.SECRET_KEY.encode()):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid API Key",
@@ -137,19 +134,23 @@ async def verify_api_key_or_jwt(
     if settings.DEMO_MODE:
         return "demo_mode_sih_2026"
 
+    # Case pages load several independent resources. Budget authenticated reads
+    # separately from provider work and unauthenticated requests.
+    if request.headers.get("Authorization", "").lower().startswith("bearer "):
+        try:
+            user = await verify_jwt_token(request)
+        except HTTPException:
+            check_rate_limit(request, scope="unauthenticated")
+            raise
+        read_only = request.method in {"GET", "HEAD"}
+        check_rate_limit(
+            request, scope="read" if read_only else "write", principal=user.id, limit=120 if read_only else 20,
+        )
+        return user
+
     check_rate_limit(request)
-
-    # 1. Try Bearer JWT first
-    auth_header = request.headers.get("Authorization", "")
-    if auth_header.lower().startswith("bearer "):
-        token = auth_header.split(" ", 1)[1]
-        from fastapi.security import HTTPAuthorizationCredentials
-        from app.api.jwt_auth import get_current_user
-        creds = HTTPAuthorizationCredentials(scheme="Bearer", credentials=token)
-        return await get_current_user(creds)
-
     # 2. Fall back to X-API-Key
-    if api_key and api_key == settings.SECRET_KEY:
+    if api_key and compare_digest(api_key.encode(), settings.SECRET_KEY.encode()):
         return api_key
 
     # 3. Neither present / valid
@@ -162,3 +163,10 @@ async def verify_api_key_or_jwt(
         status_code=status.HTTP_401_UNAUTHORIZED,
         detail="Authentication required: provide X-API-Key or Authorization: Bearer <token>",
     )
+
+
+async def require_case_writer(auth=Depends(verify_api_key_or_jwt)):
+    """Services and analyst/admin accounts can create or modify case data."""
+    if not isinstance(auth, str) and not auth.can_create():
+        raise HTTPException(status_code=403, detail="This role cannot modify investigations")
+    return auth

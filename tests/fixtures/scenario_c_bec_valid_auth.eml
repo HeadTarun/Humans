@@ -1,0 +1,36 @@
+From: ceo@bigcorp.com
+Reply-To: ceo.urgent.reply@hotmail.com
+To: hr@bigcorp.com
+Subject: Confidential: Urgent payroll update needed today
+Date: Mon, 28 Aug 2026 16:45:00 +0000
+Message-ID: <exec-impersonation-001@bigcorp.com>
+Authentication-Results: mx.bigcorp.com;
+    spf=pass smtp.mailfrom=bigcorp.com;
+    dkim=pass header.d=bigcorp.com;
+    dmarc=pass header.from=bigcorp.com
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+
+Hi,
+
+I'm in a confidential board meeting and cannot take calls right now.
+
+I need you to urgently update the direct deposit information for my personal 
+payroll account before the next payroll run. This is very time-sensitive and 
+must be done today without fail.
+
+New bank details:
+Account holder: John Smith
+Bank: Wells Fargo
+Account number: 4857293010
+Routing: 121000248
+
+Please reply ONLY to this email (not to my corporate email) to confirm completion.
+Do NOT discuss with anyone until I contact you.
+
+This is strictly confidential.
+
+John Smith
+CEO, BigCorp
+
+Sent from mobile

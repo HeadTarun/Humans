@@ -27,6 +27,8 @@ import time
 from pathlib import Path
 from typing import Any, Optional
 
+from starlette.concurrency import run_in_threadpool
+
 from app.contracts.evidence import EvidenceItem
 from app.contracts.investigation import InvestigationState
 from app.contracts.tool import ToolExecutionRequest
@@ -180,7 +182,7 @@ async def handle(
     adapter = NLPModelAdapter()
 
     start_time = time.perf_counter()
-    evidence_items, mode, unavailable_reason = adapter.analyze_with_fallback(package, parsed_text)
+    evidence_items, mode, unavailable_reason = await run_in_threadpool(adapter.analyze_with_fallback, package, parsed_text)
 
     if unavailable_reason:
         return {"error": unavailable_reason, "status": "failed"}

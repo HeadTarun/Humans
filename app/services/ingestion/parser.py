@@ -161,23 +161,28 @@ def parse_received_hop(index: int, header_val: str) -> ReceivedHop:
     )
 
 class EmailParser:
-    def __init__(self, storage_dir: str = "/tmp/emails"):
+    def __init__(self, storage_dir: str | None = "/tmp/emails"):
         self.storage_dir = storage_dir
         self.html_parser = HTMLEmailParser()
-        os.makedirs(self.storage_dir, exist_ok=True)
+        if self.storage_dir is not None:
+            os.makedirs(self.storage_dir, exist_ok=True)
 
-    def parse(self, raw_bytes: bytes) -> ParsedEmail:
+    def parse(self, raw_bytes: bytes, *, trust_auth_headers: bool = True) -> ParsedEmail:
         sha256 = hashlib.sha256(raw_bytes).hexdigest()
         
         # Save raw artifact
-        artifact_filename = f"{sha256}.eml"
-        artifact_path = os.path.join(self.storage_dir, artifact_filename)
-        if not os.path.exists(artifact_path):
-            with open(artifact_path, "wb") as f:
-                f.write(raw_bytes)
+        artifact_path = ""
+        if self.storage_dir is not None:
+            artifact_path = os.path.join(self.storage_dir, f"{sha256}.eml")
+            if not os.path.exists(artifact_path):
+                with open(artifact_path, "wb") as artifact:
+                    artifact.write(raw_bytes)
 
         try:
             msg = email.message_from_bytes(raw_bytes, policy=email.policy.default)
+            if not trust_auth_headers:
+                for header in ("Authentication-Results", "ARC-Authentication-Results", "Received-SPF"):
+                    del msg[header]
         
             from_header = msg.get("From")
             reply_to_header = msg.get("Reply-To")
@@ -357,15 +362,15 @@ class EmailParser:
                 sha256=sha256
             )
         except Exception as exc:
-            logger.error(
-                "EMAIL_PARSE_ERROR sha256=%s type=%s detail=%s",
-                sha256, type(exc).__name__, exc,
-            )
+            if self.storage_dir is None:
+                logger.error("EMAIL_PARSE_ERROR type=%s", type(exc).__name__)
+            else:
+                logger.error("EMAIL_PARSE_ERROR sha256=%s type=%s detail=%s", sha256, type(exc).__name__, exc)
             return ParsedEmail(
                 message_id=None,
                 headers=HeaderSet(),
                 raw_artifact_reference=artifact_path,
                 sha256=sha256,
                 parsing_status="error",
-                parsing_error=str(exc)
+                parsing_error=str(exc) if self.storage_dir is not None else "Unable to parse the email"
             )

@@ -258,6 +258,8 @@ class InvestigationState(BaseContract):
     # ---- Identity ----
     case_id: CaseId
     original_case_id: Optional[CaseId] = None
+    history_tenant_id: str = Field(default="default_tenant", exclude=True)
+    history_user_id: str | None = Field(default=None, exclude=True)
     created_at: datetime = Field(default_factory=utcnow)
 
     # ---- Hypotheses ----

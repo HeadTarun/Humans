@@ -25,6 +25,7 @@ DESIGN:
 from __future__ import annotations
 
 from app.contracts.common import utcnow
+from app.core.ssrf_guard import is_safe_ip
 from app.contracts.investigation import (
     InvestigationLevel,
     InvestigationStatus,
@@ -33,6 +34,9 @@ from app.contracts.investigation import (
 )
 from app.contracts.result import (
     RESOURCE_STOP_REASONS,
+    CaseEmailArtifact,
+    CaseAttachment,
+    CaseLink,
     ContentAnalysisSummary,
     GeoLocationSummary,
     InvestigationResult,
@@ -57,6 +61,7 @@ def _geolocation_summaries(stage1: Stage1Result) -> list[GeoLocationSummary]:
         "geolocation_provider": "provider", "geolocation_error": "unavailable_reason",
         "ip_country": "country", "ip_country_code": "country_code",
         "ip_region": "region", "ip_city": "city", "ip_asn": "asn",
+        "ip_latitude": "latitude", "ip_longitude": "longitude",
         "ip_is_private": "is_private", "ip_is_reserved": "is_reserved",
         "ip_is_loopback": "is_loopback", "ip_is_link_local": "is_link_local",
         "ip_is_multicast": "is_multicast", "ip_is_unspecified": "is_unspecified",
@@ -81,6 +86,7 @@ def _geolocation_summaries(stage1: Stage1Result) -> list[GeoLocationSummary]:
             ip=hop.sending_ip,
             hop_position=hop.position,
             hostname=hop.sending_hostname,
+            receiving_hostname=hop.receiving_hostname,
             timestamp=hop.timestamp,
             provider_observations=observations_by_ip.get(hop.sending_ip, []),
             **data,
@@ -214,6 +220,7 @@ def to_investigation_result(stage1: Stage1Result) -> InvestigationResult:
     # 5. Build 5-layer intelligence correlation breakdown
     # ----------------------------------------------------------------
     _geo_summaries = _geolocation_summaries(stage1)
+    reported_origin = next((hop.ip for hop in reversed(_geo_summaries) if is_safe_ip(hop.ip)), None)
     try:
         _analysis_layers, _investigation_hypothesis = build_analysis_layers(
             evidence=stage1.all_evidence,
@@ -253,6 +260,31 @@ def to_investigation_result(stage1: Stage1Result) -> InvestigationResult:
         threat_intelligence=list(state.threat_intelligence),
         historical_matches=list(state.historical_matches),
         geolocation=_geo_summaries,
+        origin_ip=reported_origin,
+        origin_basis="earliest_reported_public_relay" if reported_origin else None,
+        email_artifact=CaseEmailArtifact(
+            subject=stage1.package.headers.subject,
+            sender=stage1.package.sender.email_address or stage1.package.sender.raw_from,
+            recipients=stage1.package.recipients.email_addresses,
+            message_id=stage1.package.headers.message_id,
+            date=stage1.package.headers.date,
+            reply_to=stage1.package.sender.reply_to_email,
+            return_path=stage1.package.sender.return_path_email,
+            reported_authentication=[{
+                "protocol": auth.protocol.value,
+                "result": auth.result.value,
+                **({"domain": auth.domain} if auth.domain else {}),
+            } for auth in stage1.package.authentication.results],
+            attachments=[CaseAttachment(
+                filename=attachment.filename, mime_type=attachment.mime_type,
+                size_bytes=attachment.size_bytes, sha256=attachment.sha256_hash,
+                executable_signature=attachment.is_executable_signature, archive=attachment.is_archive,
+            ) for attachment in stage1.package.attachments],
+            links=[CaseLink(
+                url=url.raw_url, hostname=url.hostname, source=url.extracted_from,
+                link_mismatch=url.link_mismatch, obfuscated=url.is_obfuscated,
+            ) for url in stage1.package.urls],
+        ),
         content_analysis=_content_summary(stage1),
 
         # Hypotheses

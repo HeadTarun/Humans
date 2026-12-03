@@ -100,8 +100,8 @@ def _canonicalise_url(raw_url: str) -> str:
 
 def _extract_domain(raw_url: str) -> str:
     try:
-        import tldextract
-        ext = tldextract.extract(raw_url)
+        from app.services.tools.handlers.url_canonicalizer import _extract_suffix
+        ext = _extract_suffix(raw_url)
         return f"{ext.domain}.{ext.suffix}" if ext.suffix else ext.domain
     except Exception:  # noqa: BLE001
         return ""
@@ -186,7 +186,7 @@ def _map_inputs_for_tool(
             inputs.append({"email_address": package.sender.email_address})
 
     if tool_name == "nlp_intent_ml":
-        if package.raw_artifact_reference and package.body and (package.body.visible_text_length or package.body.plain_text_length or package.body.html_length):
+        if package.body and (package.body.visible_text_length or package.body.plain_text_length or package.body.html_length):
             inputs.append({"artifact_reference": package.raw_artifact_reference})
 
     # Deterministic dedup: identical frozenset-of-items inputs collapse
@@ -292,6 +292,7 @@ async def run_adaptive_loop(
     package: EmailEvidencePackage,
     initial_evidence: list[EvidenceItem],
     audit: AuditLogger,
+    allowed_tools: frozenset[str] | None = None,
 ) -> tuple[InvestigationState, list[EvidenceItem], Optional[StopDecision]]:
     """
     Run the adaptive tool-execution loop until a stop condition fires or
@@ -310,6 +311,7 @@ async def run_adaptive_loop(
     state = initial_state
     all_evidence: list[EvidenceItem] = list(initial_evidence)
     loop_started = time.perf_counter()
+    pre_loop_ms = int(initial_state.tool_cost_spent.latency_ms)
 
     while state.iteration_count < state.max_iterations:
         # 1. Re-evaluate hypotheses, profiles and candidates (level-gated)
@@ -323,6 +325,8 @@ async def run_adaptive_loop(
             current_level=state.investigation_level,
         )
         candidates = sorted(set(candidates) | set(_required_package_tools(package, state.investigation_level, attempted)))
+        if allowed_tools is not None:
+            candidates = [name for name in candidates if name in allowed_tools and not get_tool(name).external_api]
         state = state.model_copy(update={
             "attack_hypotheses": hypotheses,
             "tools_available": candidates,
@@ -343,6 +347,10 @@ async def run_adaptive_loop(
             all_level_candidates = sorted(set(all_level_candidates) | set(
                 _required_package_tools(package, InvestigationLevel.L3_GROQ, attempted)
             ))
+            if allowed_tools is not None:
+                all_level_candidates = [
+                    name for name in all_level_candidates if name in allowed_tools and not get_tool(name).external_api
+                ]
             if all_level_candidates and _LEVEL_RANK[state.investigation_level] < 3:
                 new_level = InvestigationLevel(
                     list(_LEVEL_RANK)[_LEVEL_RANK[state.investigation_level] + 1]
@@ -379,7 +387,12 @@ async def run_adaptive_loop(
         tool_def = get_tool(top_score.tool_name)
 
         # 5. Budget gates (before executing anything)
+        spent = state.tool_cost_spent.model_copy(update={
+            "latency_ms": pre_loop_ms + int((time.perf_counter() - loop_started) * 1000),
+        })
+        state = state.model_copy(update={"tool_cost_spent": spent})
         remaining = calculate_budget_remaining(state)
+        state = state.model_copy(update={"budget_remaining": remaining})
         if remaining.max_latency_ms <= 0:
             break
         if remaining.max_tool_calls <= 0:
@@ -440,6 +453,8 @@ async def run_adaptive_loop(
         external_used = 0
         for res in results:
             items, error = _normalise_execution_result(res, state.case_id, tool_def, normaliser)
+            if error is None and any(item.case_id != state.case_id for item in items):
+                error = "The tool returned evidence for a different case"
             if error is not None:
                 failed_reasons.append(error)
             else:

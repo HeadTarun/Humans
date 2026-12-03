@@ -1,4 +1,4 @@
-from fastapi import Request, HTTPException, Security
+from fastapi import HTTPException, Security
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 import logging
 from google.oauth2 import id_token
@@ -10,7 +10,7 @@ logger = logging.getLogger(__name__)
 security = HTTPBearer(auto_error=False)
 
 def verify_token(credentials: HTTPAuthorizationCredentials = Security(security)):
-    if credentials is None:
+    if credentials is None or not settings.GOOGLE_CLOUD_PROJECT:
         raise HTTPException(status_code=401, detail="Not authenticated")
     token = credentials.credentials
     try:
@@ -22,7 +22,7 @@ def verify_token(credentials: HTTPAuthorizationCredentials = Security(security))
             audience=settings.GOOGLE_CLOUD_PROJECT
         )
         return decoded_token
-    except Exception as e:
-        logger.error(f"Error verifying token: {e}")
-        raise HTTPException(status_code=401, detail="Invalid authentication token")
+    except Exception as exc:
+        logger.warning("Firebase token verification failed: %s", type(exc).__name__)
+        raise HTTPException(status_code=401, detail="Invalid authentication token") from None
 

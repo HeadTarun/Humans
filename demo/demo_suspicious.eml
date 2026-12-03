@@ -1,0 +1,17 @@
+From: Example Bank Security <security@example-bank.example>
+Reply-To: account-review@bank-review.example
+Return-Path: <bounce@bank-review.example>
+To: presenter@demo.example
+Subject: Urgent action: verify your account immediately
+Date: Fri, 27 Nov 2026 05:30:00 +0000
+Message-ID: <mvp-suspicious@demo.example>
+Received: from relay.bank-review.example (relay.bank-review.example [192.0.2.52]) by mx.demo.example with ESMTP; Fri, 27 Nov 2026 05:30:00 +0000
+Authentication-Results: mx.demo.example;
+    spf=fail smtp.mailfrom=bank-review.example;
+    dkim=fail header.d=example-bank.example;
+    dmarc=fail header.from=example-bank.example
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+
+Bank security: Your account will be suspended within 24 hours.
+Verify your password at https://bank-review.example/verify

@@ -176,7 +176,8 @@ cython_debug/
 C:\Users\Tarun dange\Arun\AI Agents\SIH_Project\Humans\backend\ml_models\lightclassifier\model.safetensors
 ml_models/lightclassifier/model.onnx
 ml_models/lightclassifier/model.safetensor
-ml_models/
+ml_models/*
+!ml_models/.gitkeep
 # Large Machine Learning Models
 backend/ml_models/
 *.safetensors
@@ -184,6 +185,9 @@ backend/ml_models/
 *.h5
 *.pt
 *.pth
-C:\Users\Tarun dange\Arun\AI Agents\SIH_Project\Humans\backend\tests
-tests/
-C:\Users\Tarun dange\Arun\AI Agents\SIH_Project\Humans\backend\tests\fixtures
+# Local account hashes and signing keys
+/data/
+/ashielder.sqlite3
+
+# Keep the original received-mail sample local.
+/tests/fixtures/golden_google_zendesk.eml

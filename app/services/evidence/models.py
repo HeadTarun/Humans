@@ -474,19 +474,12 @@ class HeaderEvidence(BaseContract):
 
 
 # ---------------------------------------------------------------------------
-# ASH-format Case ID generator
-# Generates IDs in the format: ASH-{year}-{4-digit-random}
-# Example: ASH-2026-7431
-# This is the public-facing case identifier used throughout the UI.
-# ---------------------------------------------------------------------------
-
 def _generate_ash_case_id() -> str:
-    """Generate a forensic case identifier in ASH-YYYY-NNNN format."""
-    import random
+    """Generate a public case identifier with enough entropy for concurrent ingestion."""
     from datetime import datetime, timezone
-    year = datetime.now(timezone.utc).year
-    seq = random.randint(1000, 9999)
-    return f"ASH-{year}-{seq}"
+    from uuid import uuid4
+
+    return f"ASH-{datetime.now(timezone.utc).year}-{uuid4().hex}"
 
 
 # ---------------------------------------------------------------------------
@@ -510,7 +503,7 @@ class EmailEvidencePackage(BaseContract):
     schema_version allows evolution without breaking stored cases.
     """
     schema_version: str = Field(default="1.0")
-    package_id: str = Field(default_factory=lambda: _generate_ash_case_id())
+    package_id: str = Field(default_factory=_generate_ash_case_id)
     case_id: Optional[str] = Field(
         default=None,
         description="Set by the case manager when this package is assigned to a case"

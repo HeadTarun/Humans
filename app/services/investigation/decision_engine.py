@@ -33,6 +33,8 @@ import time
 from dataclasses import dataclass
 from typing import Optional
 
+from starlette.concurrency import run_in_threadpool
+
 logger = logging.getLogger(__name__)
 
 from app.contracts.evidence import EvidenceItem
@@ -122,6 +124,9 @@ class InvestigationDecisionEngine:
         package: EmailEvidencePackage,
         original_case_id: str | None = None,
         started_at: float | None = None,
+        allowed_tools: frozenset[str] | None = None,
+        tenant_id: str = "default_tenant",
+        history_user_id: str | None = None,
     ) -> Stage1Result:
         """
         Execute the complete Stage 1 investigation pass.
@@ -141,6 +146,11 @@ class InvestigationDecisionEngine:
         # 1. Initialize state
         # ------------------------------------------------------------------
         state, l0_facts = init_state(package, original_case_id=original_case_id)
+        package = package.model_copy(update={"case_id": state.case_id})
+        state = state.model_copy(update={
+            "history_tenant_id": tenant_id,
+            "history_user_id": history_user_id,
+        })
         # Charge parse/normalization time supplied by the API entry point.
         # It is pipeline latency, not a tool execution, so do not increment
         # the tool-call budget.
@@ -164,26 +174,24 @@ class InvestigationDecisionEngine:
         #     so historical signals can influence hypothesis scores.
         #     Gracefully no-ops if DB is unavailable.
         # ------------------------------------------------------------------
-        try:
-            from app.repositories.db import SessionLocal
-            from app.repositories.historical_repository import HistoricalRepository
-            from app.services.investigation.historical_lookup import FastHistoricalLookup
-            # DB is initialized at startup via lifespan() — no per-request init needed.
-            with SessionLocal() as _session:
-                _hist_repo = HistoricalRepository(_session)
-                _hist_facts = FastHistoricalLookup(_hist_repo).perform_lookup(package)
-                l0_facts.extend(_hist_facts)
-                fact_ids = [f.evidence_id for f in l0_facts]
-        except Exception as _hist_exc:  # noqa: BLE001
-            # Historical lookup is best-effort: DB unavailable ≠ no historical matches.
-            # Log at WARNING (not ERROR) so operators can detect persistent failures
-            # without alarming on transient connectivity issues.
-            # IMPORTANT: log the exception TYPE only — never exc_info=True here
-            # because the exception message may contain DB connection strings.
-            logger.warning(
-                "Historical lookup non-fatal failure (investigation continues): %s",
-                type(_hist_exc).__name__,
-            )
+        if allowed_tools is None or history_user_id is not None:
+            try:
+                from app.repositories.db import SessionLocal
+                from app.repositories.historical_repository import HistoricalRepository
+                from app.services.investigation.historical_lookup import FastHistoricalLookup
+                def load_history():
+                    with SessionLocal() as session:
+                        repository = HistoricalRepository(
+                            session, history_tenant_id=tenant_id, history_user_id=history_user_id,
+                        )
+                        return FastHistoricalLookup(repository).perform_lookup(package)
+
+                matches = await run_in_threadpool(load_history)
+                l0_facts.extend(matches)
+                state = state.model_copy(update={"historical_matches": [item.evidence_id for item in matches]})
+                fact_ids = [fact.evidence_id for fact in l0_facts]
+            except Exception as exc:
+                logger.warning("Historical lookup non-fatal failure: %s", type(exc).__name__)
 
         # ------------------------------------------------------------------
         # 2. Transition INITIALIZED → LEVEL_0
@@ -257,13 +265,14 @@ class InvestigationDecisionEngine:
             initial_state=state,
             package=package,
             initial_evidence=l0_facts,
-            audit=audit
+            audit=audit,
+            allowed_tools=allowed_tools,
         )
         
         # ------------------------------------------------------------------
-        # 6. Evaluate stop conditions again post-tools
+        # 6. Finalize the stopping decision from the adaptive loop.
         # ------------------------------------------------------------------
-        stop_decision = should_stop(state)
+        stop_decision = post_stop_decision or should_stop(state)
 
         if stop_decision.should_stop:
             state = stop_investigation(

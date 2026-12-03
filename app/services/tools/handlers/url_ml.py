@@ -7,8 +7,9 @@ URL ML Handler (Level 1).
 from __future__ import annotations
 
 import logging
-import time
 from typing import Any, Optional
+
+from starlette.concurrency import run_in_threadpool
 
 from app.contracts.investigation import InvestigationState
 from app.contracts.tool import ToolExecutionRequest
@@ -31,9 +32,8 @@ async def handle(
 
     adapter = URLModelAdapter()
     
-    start_time = time.perf_counter()
     try:
-        evidence_item = adapter.analyze(canonical_url, state.case_id)
+        evidence_item = await run_in_threadpool(adapter.analyze, canonical_url, state.case_id)
     except ModelFailureError as e:
         logger.error(f"URL ML failed: {e}")
         return {"error": str(e), "status": "failed"}

@@ -63,12 +63,15 @@ class GeoLocationSummary(BaseContract):
     ip: str
     hop_position: int
     hostname: Optional[str] = None
+    receiving_hostname: Optional[str] = None
     timestamp: Optional[datetime] = None
     country: Optional[str] = None
     country_code: Optional[str] = None
     region: Optional[str] = None
     city: Optional[str] = None
     asn: Optional[str] = None
+    latitude: Optional[float] = None
+    longitude: Optional[float] = None
     provider: Optional[str] = None
     source: str = "not_attempted"
     success: bool = False
@@ -83,6 +86,39 @@ class GeoLocationSummary(BaseContract):
         default_factory=list,
         description="Provider-attributed geolocation attempts retained alongside the effective summary.",
     )
+
+
+class CaseAttachment(BaseContract):
+    filename: str
+    mime_type: str
+    size_bytes: int
+    sha256: str
+    executable_signature: bool = False
+    archive: bool = False
+
+
+class CaseLink(BaseContract):
+    url: str
+    hostname: Optional[str] = None
+    source: str
+    link_mismatch: bool = False
+    obfuscated: bool = False
+
+
+class CaseEmailArtifact(BaseContract):
+    """Email identifiers and header metadata retained with a forensic case."""
+
+    source: str = "upload"
+    subject: Optional[str] = None
+    sender: Optional[str] = None
+    recipients: list[str] = Field(default_factory=list)
+    message_id: Optional[str] = None
+    date: Optional[datetime] = None
+    reply_to: Optional[str] = None
+    return_path: Optional[str] = None
+    reported_authentication: list[dict[str, str]] = Field(default_factory=list)
+    attachments: list[CaseAttachment] = Field(default_factory=list)
+    links: list[CaseLink] = Field(default_factory=list)
 
 
 class ContentAnalysisSummary(BaseContract):
@@ -233,6 +269,9 @@ class InvestigationResult(BaseContract):
     # Compact response summaries. The evidence endpoint remains authoritative
     # for the full forensic objects.
     geolocation: list[GeoLocationSummary] = Field(default_factory=list)
+    email_artifact: Optional[CaseEmailArtifact] = None
+    origin_ip: Optional[str] = None
+    origin_basis: Optional[str] = None
     content_analysis: Optional[ContentAnalysisSummary] = None
 
     # Hypotheses

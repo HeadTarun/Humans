@@ -7,6 +7,7 @@ It handles resolution, caching, rate limiting, and failure semantics.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import uuid
 import importlib
@@ -96,7 +97,9 @@ class ToolExecutor:
         # 3. Execute
         try:
             # We pass package if needed (local tools like canonicalizer might need it)
-            output = await handler(request, state, package=package)
+            timeout = max(0.001, state.budget_remaining.max_latency_ms / 1000)
+            async with asyncio.timeout(timeout):
+                output = await handler(request, state, package=package)
             
             completed_at = datetime.now(timezone.utc)
             latency_ms = (completed_at - started_at).total_seconds() * 1000
@@ -150,16 +153,30 @@ class ToolExecutor:
                 external_calls_made=external_calls_made,
             )
             
-        except Exception as e:
-            logger.exception(f"Tool {request.tool_name} failed")
-            # In a full implementation, we'd catch specific exceptions for 
-            # RATE_LIMITED, TIMEOUT, etc. For now, default to FAILED.
+        except TimeoutError:
             return ToolExecutionResult(
                 execution_id=execution_id,
                 tool_name=request.tool_name,
-                status=ToolExecutionStatus.FAILED,
+                status=ToolExecutionStatus.TIMEOUT,
                 started_at=started_at,
                 completed_at=datetime.now(timezone.utc),
-                error=str(e),
+                error="Investigation time budget reached",
                 external_calls_made=1 if tool_def.external_api else 0,
+            )
+        except Exception as exc:
+            logger.warning("Tool failure tool=%s category=%s", request.tool_name, type(exc).__name__)
+            category = str(exc)
+            known = {
+                "PROVIDER_NOT_CONFIGURED", "PROVIDER_UNAVAILABLE", "RATE_LIMITED",
+                "MALFORMED_PROVIDER_RESPONSE", "SSRF_BLOCKED_IP", "SSRF_BLOCKED_URL",
+            }
+            request_sent = category not in {"PROVIDER_NOT_CONFIGURED", "SSRF_BLOCKED_IP", "SSRF_BLOCKED_URL"}
+            return ToolExecutionResult(
+                execution_id=execution_id,
+                tool_name=request.tool_name,
+                status=ToolExecutionStatus.RATE_LIMITED if category == "RATE_LIMITED" else ToolExecutionStatus.FAILED,
+                started_at=started_at,
+                completed_at=datetime.now(timezone.utc),
+                error=category if category in known else "Tool execution failed",
+                external_calls_made=int(tool_def.external_api and request_sent),
             )

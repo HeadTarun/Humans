@@ -15,6 +15,7 @@ Never logs credentials, email content, or internal paths.
 
 from __future__ import annotations
 
+import re
 import uuid
 
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -27,7 +28,8 @@ class RequestIDMiddleware(BaseHTTPMiddleware):
 
     async def dispatch(self, request: Request, call_next) -> Response:
         # Accept a caller-supplied ID (e.g., from load balancer) or generate one.
-        request_id = request.headers.get("X-Request-ID") or uuid.uuid4().hex
+        supplied = request.headers.get("X-Request-ID", "")
+        request_id = supplied if re.fullmatch(r"[A-Za-z0-9_-]{1,80}", supplied) else uuid.uuid4().hex
         request.state.request_id = request_id
 
         response: Response = await call_next(request)

@@ -238,10 +238,18 @@ def _extract_l0_facts(
             source_field="Received headers",
         ))
 
+    if package.sender.email_address:
+        facts.append(_make_fact_evidence(case_id, "claimed_sender", package.sender.email_address,
+                                        EvidenceCategory.HEADER, "From header", package.sender.email_address))
+    for ip in dict.fromkeys(hop.sending_ip for hop in package.received_hops if hop.sending_ip):
+        facts.append(_make_fact_evidence(case_id, "relay_reported_ip", ip, EvidenceCategory.RELAY, "Received headers", ip))
+
 
 
     # Attachment indicators
     for att in package.attachments:
+        facts.append(_make_fact_evidence(case_id, "attachment_sha256", att.sha256_hash,
+                                        EvidenceCategory.ATTACHMENT, "MIME attachment", att.sha256_hash))
         if att.is_executable_signature:
             facts.append(_make_fact_evidence(
                 case_id=case_id,
@@ -263,6 +271,8 @@ def _extract_l0_facts(
 
     # URL indicators (presence only; scheme check for http)
     for url_ind in package.urls:
+        facts.append(_make_fact_evidence(case_id, "observed_url", url_ind.raw_url,
+                                        EvidenceCategory.URL, "URL extracted from body/html", url_ind.raw_url))
         scheme = url_ind.scheme
         if scheme == "http":
             facts.append(_make_fact_evidence(

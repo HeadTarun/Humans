@@ -149,17 +149,18 @@ class HeaderHeuristicAnalyzer:
 # caching by object identity is safe: the same package instance can only
 # ever produce the same analysis.
 # ---------------------------------------------------------------------------
-_ANALYSIS_CACHE: dict[int, list[EvidenceItem]] = {}
- 
+_ANALYSIS_CACHE: dict[tuple[int, str], tuple[weakref.ReferenceType[EmailEvidencePackage], list[EvidenceItem]]] = {}
+
+
 def get_header_heuristics(package: EmailEvidencePackage, case_id: Optional[str] = None) -> List[EvidenceItem]:
-    """Shared entry point for every header-derived tool. Computes
-    HeaderHeuristicAnalyzer().analyze() at most once per package instance."""
-    key = id(package)
+    """Share header analysis only while the originating package is alive."""
+    case_id = case_id or package.package_id
+    key = (id(package), case_id)
     cached = _ANALYSIS_CACHE.get(key)
-    if cached is not None:
-        return cached
+    if cached is not None and cached[0]() is package:
+        return cached[1]
+
     result = HeaderHeuristicAnalyzer().analyze(package, case_id)
-    _ANALYSIS_CACHE[key] = result
-    if len(_ANALYSIS_CACHE) > 1000:
-        _ANALYSIS_CACHE.pop(next(iter(_ANALYSIS_CACHE)))
+    reference = weakref.ref(package, lambda _: _ANALYSIS_CACHE.pop(key, None))
+    _ANALYSIS_CACHE[key] = (reference, result)
     return result

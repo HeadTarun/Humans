@@ -9,7 +9,7 @@ to minimize downstream API calls.
 from __future__ import annotations
 
 import logging
-import tldextract
+from tldextract import TLDExtract
 from typing import Any, Optional
 from urllib.parse import urlparse, urlunparse, parse_qsl, urlencode
 
@@ -25,6 +25,8 @@ _TRACKING_PARAMS = {
     "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content",
     "fbclid", "gclid", "msclkid", "mc_eid", "_hsenc", "_hsmi",
 }
+
+_extract_suffix = TLDExtract(cache_dir=None, suffix_list_urls=())
 
 def _canonicalize_url(raw_url: str) -> str:
     """Normalize a URL and strip common tracking parameters/fragments."""
@@ -84,7 +86,7 @@ async def handle(
         canon_str = _canonicalize_url(url_ind.raw_url)
         
         if canon_str not in canonical_map:
-            ext = tldextract.extract(canon_str)
+            ext = _extract_suffix(canon_str)
             domain = f"{ext.domain}.{ext.suffix}" if ext.suffix else ext.domain
             
             canonical_map[canon_str] = URLCanonical(

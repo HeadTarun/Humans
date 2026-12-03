@@ -1,0 +1,11 @@
+From: Sender <sender@example.com>
+To: Recipient <recipient@example.test>
+Reply-To: Support <support@example.test>
+Subject: Forensic fixture for received hops
+Message-ID: <mail@example.test>
+Received: by mx.example.test with SMTP id fixture1; Tue, 12 Oct 2021 10:11:00 +0000
+Received: from mail.example.com (mail.example.com [209.85.220.69]) by mx.example.test with ESMTP id fixture2; Tue, 12 Oct 2021 10:10:00 +0000
+Date: Tue, 12 Oct 2021 10:09:00 +0000
+Content-Type: text/plain; charset=utf-8
+
+Synthetic fixture for header analysis.

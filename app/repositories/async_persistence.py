@@ -17,10 +17,10 @@ from app.models.base import Base
 from app.repositories.historical_repository import HistoricalRepository
 
 
-ASYNC_PERSISTENCE_ENABLED = settings.DATABASE_URL.startswith("postgresql+asyncpg://") or settings.DATABASE_URL.startswith("sqlite+aiosqlite://")
+ASYNC_PERSISTENCE_ENABLED = settings.DATABASE_URL.startswith("postgresql+asyncpg://")
 
 # Pass statement_cache_size=0 to fix asyncpg on PgBouncer (Supabase default)
-engine_kwargs = {"pool_pre_ping": True}
+engine_kwargs = {"pool_pre_ping": True, "hide_parameters": True}
 if "postgresql+asyncpg" in settings.DATABASE_URL:
     engine_kwargs["connect_args"] = {"statement_cache_size": 0}
 
@@ -46,6 +46,8 @@ async def persist_investigation(
     audit_records: list[AuditRecord],
     user_id: str | None = None,
     tenant_id: str = "default_tenant",
+    original_case_id: str | None = None,
+    eml_sha256: str | None = None,
 ) -> None:
     if AsyncSessionLocal is None:
         raise RuntimeError("Async persistence is unavailable for the configured DATABASE_URL")
@@ -54,6 +56,8 @@ async def persist_investigation(
         # transaction while reusing the audited repository mapping logic.
         await session.run_sync(
             lambda sync_session: HistoricalRepository(sync_session).save_investigation(
-                result, evidence, audit_records, user_id=user_id, tenant_id=tenant_id
+                result, evidence, audit_records, user_id=user_id, tenant_id=tenant_id,
+                original_case_id=original_case_id,
+                eml_sha256=eml_sha256,
             )
         )

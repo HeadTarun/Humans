@@ -24,11 +24,14 @@ from __future__ import annotations
 
 import logging
 from datetime import datetime, timedelta, timezone
-from functools import lru_cache
 from typing import Optional
 
-from fastapi import Depends, HTTPException, Request, status
+import jwt
+from jwt import ExpiredSignatureError, InvalidTokenError
+
+from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from starlette.concurrency import run_in_threadpool
 
 from app.core.config import settings
 
@@ -72,14 +75,6 @@ def create_access_token(
         Clients MUST NOT send tenant_id as a query param or body field for
         authorization purposes — the token claim is the authoritative source.
     """
-    try:
-        from jose import jwt
-    except ImportError as exc:
-        raise RuntimeError(
-            "python-jose is required for JWT auth. "
-            "Add 'python-jose[cryptography]' to requirements.txt"
-        ) from exc
-
     if expires_in is None:
         expires_in = timedelta(minutes=settings.JWT_EXPIRE_MINUTES)
 
@@ -108,17 +103,11 @@ def decode_access_token(token: str) -> dict:
         HTTPException 401 on invalid / expired tokens.
     """
     try:
-        from jose import JWTError, jwt
-        from jose.exceptions import ExpiredSignatureError
-    except ImportError as exc:
-        raise RuntimeError("python-jose is required for JWT auth") from exc
-
-    try:
         payload = jwt.decode(
             token,
             _jwt_secret(),
             algorithms=[settings.JWT_ALGORITHM],
-            options={"verify_iss": True},
+            options={"require": ["iss", "exp", "sub"]},
             issuer=_ISSUER,
         )
         return payload
@@ -128,10 +117,10 @@ def decode_access_token(token: str) -> dict:
             detail="Token has expired",
             headers={"WWW-Authenticate": "Bearer"},
         )
-    except JWTError as exc:
+    except InvalidTokenError:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail=f"Invalid token: {exc}",
+            detail="Invalid token",
             headers={"WWW-Authenticate": "Bearer"},
         )
 
@@ -168,9 +157,11 @@ async def get_current_user(
     from app.repositories.db import SessionLocal
     from app.models.user_model import UserModel
 
-    with SessionLocal() as session:
-        user = session.get(UserModel, user_id)
+    def load_user():
+        with SessionLocal() as session:
+            return session.get(UserModel, user_id)
 
+    user = await run_in_threadpool(load_user)
     if user is None:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,

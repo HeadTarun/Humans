@@ -1,3 +1,4 @@
+.git
 # Secrets & local config — never bake into images
 .env
 .env.*
@@ -15,11 +16,13 @@ htmlcov/
 
 # Large or non-runtime files copied into the image
 *.zip
-ml_models/
+# ml_models/  <-- COMMENTED OUT: We MUST include ML models in the Docker image!
 backend.zip
 log.txt
 output.txt
 temp_output.txt
 *.eml
-*.mmdb
+# *.mmdb      <-- COMMENTED OUT: We MUST include GeoIP databases in the Docker image!
 tests/
+# Keep local credentials out of images
+data/

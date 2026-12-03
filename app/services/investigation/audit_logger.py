@@ -45,10 +45,13 @@ class AuditLogger:
         records = logger.records
     """
 
-    def __init__(self, case_id: CaseId) -> None:
+    def __init__(self, case_id: CaseId, *, previous: AuditRecord | None = None) -> None:
         self._case_id: CaseId = case_id
         self._records: list[AuditRecord] = []
-        self._step: int = 0
+        if previous is not None and previous.case_id != case_id:
+            raise AuditChainIntegrityError("Cannot continue an audit trail from a different case")
+        self._step = previous.step + 1 if previous is not None else 0
+        self._initial_hash = previous.hash_self if previous is not None else GENESIS_HASH
 
     @property
     def records(self) -> list[AuditRecord]:
@@ -57,9 +60,9 @@ class AuditLogger:
 
     @property
     def last_hash(self) -> str:
-        """The hash_self of the most recent record, or GENESIS_HASH if chain is empty."""
+        """The hash_self of the most recent record, or the hash from which this logger continued."""
         if not self._records:
-            return GENESIS_HASH
+            return self._initial_hash
         return self._records[-1].hash_self
 
     def _next_step(self) -> int:
@@ -293,7 +296,7 @@ class AuditLogger:
         if not self._records:
             return True
 
-        prev_hash = GENESIS_HASH
+        prev_hash = self._initial_hash
 
         for record in self._records:
             # Check hash_prev linkage

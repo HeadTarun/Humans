@@ -1,334 +1,237 @@
-"""
-api/v1/users.py
+"""Public account signup, sign-in, and tenant-scoped user administration."""
 
-User management endpoints.
-
-POST /api/v1/users/register  — create a new user account
-POST /api/v1/users/login     — authenticate, receive JWT
-GET  /api/v1/users/me        — current user profile
-PATCH /api/v1/users/{id}/role — admin: change a user's role
-GET  /api/v1/users/          — admin: list all users
-
-Registration policy:
-    - First-ever user is automatically granted the 'admin' role.
-    - Subsequent registrations require an admin Bearer JWT (X-API-Key also works
-      so that service bootstrapping can happen without a user JWT).
-"""
-
-from __future__ import annotations
-
-import logging
-import uuid
+import os
+from contextlib import nullcontext
 from datetime import datetime, timezone
-from typing import List, Optional
+from secrets import compare_digest
+from typing import Literal
+from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
-from pydantic import BaseModel, EmailStr, Field
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from fastapi.routing import APIRoute
+from filelock import Timeout
+from pydantic import BaseModel, EmailStr, Field, field_validator
+from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 
-from app.api.auth import verify_api_key_or_jwt, verify_api_key
+from app.api.auth import check_rate_limit, verify_jwt_token
 from app.api.jwt_auth import create_access_token, get_current_user, require_role
+from app.core.config import settings
+from app.core.security import hash_password, verify_password
 from app.models.user_model import UserModel
+from app.repositories.auth_accounts import Account, AccountFile, account_from_user, locked_accounts, project_account, save_accounts
+from app.repositories.db import SessionLocal
 
-logger = logging.getLogger(__name__)
+Role = Literal["admin", "analyst", "viewer"]
 
-router = APIRouter()
 
-# ---------------------------------------------------------------------------
-# Request / Response schemas
-# ---------------------------------------------------------------------------
+class AccountRoute(APIRoute):
+    def get_route_handler(self):
+        handle = super().get_route_handler()
 
-class RegisterRequest(BaseModel):
-    email: EmailStr
-    password: str = Field(..., min_length=8, description="Minimum 8 characters")
-    role: str = Field("analyst", pattern="^(admin|analyst|viewer)$")
-    tenant_id: str = Field(
-        "default_tenant",
-        min_length=2,
-        max_length=64,
-        description="Organization/tenant identifier. All users sharing a tenant_id form an isolated workspace.",
-    )
+        async def private_handler(request: Request):
+            try:
+                return await handle(request)
+            except RequestValidationError as error:
+                detail = [{key: item[key] for key in ("loc", "msg", "type")} for item in error.errors()]
+                return JSONResponse({"detail": detail}, status_code=422)
+            except Timeout:
+                raise HTTPException(503, "The account store is busy. Please try again.") from None
+
+        return private_handler
+
+
+router = APIRouter(route_class=AccountRoute)
 
 
 class LoginRequest(BaseModel):
-    email: EmailStr
-    password: str
+    email: EmailStr = Field(max_length=255)
+    password: str = Field(min_length=1, max_length=72, repr=False)
+
+    @field_validator("password")
+    @classmethod
+    def bcrypt_size(cls, value: str) -> str:
+        if len(value.encode("utf-8")) > 72:
+            raise ValueError("Password must fit within 72 UTF-8 bytes")
+        return value
+
+
+class SignupRequest(LoginRequest):
+    password: str = Field(min_length=8, max_length=72, repr=False)
+
+
+class RegisterRequest(SignupRequest):
+    role: Role = "analyst"
+    tenant_id: str = Field("default_tenant", min_length=2, max_length=64)
 
 
 class TokenResponse(BaseModel):
     access_token: str
     token_type: str = "bearer"
-    expires_in: int  # seconds
+    expires_in: int
     user_id: str
     email: str
-    role: str
-    tenant_id: str  # included so frontend can initialize tenant context
+    role: Role
+    tenant_id: str
 
 
 class UserResponse(BaseModel):
     id: str
     email: str
-    role: str
+    role: Role
     tenant_id: str
     is_active: bool
     created_at: datetime
-    last_login: Optional[datetime]
+    last_login: datetime | None
 
 
 class RoleUpdateRequest(BaseModel):
-    role: str = Field(..., pattern="^(admin|analyst|viewer)$")
+    role: Role
 
 
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
-def _hash_password(password: str) -> str:
-    """Hash a password using bcrypt. Raises RuntimeError if passlib unavailable."""
-    from app.core.security import hash_password
-    return hash_password(password)
+async def limit_auth_requests(request: Request) -> None:
+    check_rate_limit(request, scope="accounts")
 
 
-def _verify_password(plain: str, hashed: str) -> bool:
-    """Verify a password against its bcrypt hash. Raises RuntimeError if passlib unavailable."""
-    from app.core.security import verify_password
-    try:
-        return verify_password(plain, hashed)
-    except RuntimeError:
-        # passlib unavailable — never authenticate
-        logger.error("PASSWORD_VERIFICATION_FAILED: passlib unavailable")
-        return False
+def user_response(user: UserModel) -> UserResponse:
+    return UserResponse.model_validate(user, from_attributes=True)
 
 
-def _user_to_response(u: UserModel) -> UserResponse:
-    return UserResponse(
-        id=u.id,
-        email=u.email,
-        role=u.role,
-        tenant_id=u.tenant_id,
-        is_active=u.is_active,
-        created_at=u.created_at,
-        last_login=u.last_login,
+def account_backup():
+    if settings.APP_ENV == "production":
+        return nullcontext((None, AccountFile()))
+    return locked_accounts()
+
+
+def new_account(body: SignupRequest, role: Role, tenant_id: str) -> UserResponse:
+    email = body.email.casefold()
+    credential = hash_password(body.password)
+    account = Account(
+        id=str(uuid4()), email=email, hashed_password=credential, role=role,
+        tenant_id=tenant_id, is_active=True, created_at=datetime.now(timezone.utc),
     )
+    with account_backup() as (path, data), SessionLocal() as session:
+        exists = session.scalar(select(UserModel.id).where(func.lower(UserModel.email) == email).limit(1))
+        if email in data.accounts or exists:
+            raise HTTPException(409, "Email already registered")
+        user = project_account(session, account)
+        try:
+            session.flush()
+        except IntegrityError:
+            raise HTTPException(409, "Email already registered") from None
+        response = user_response(user)
+        if path is not None:
+            data.accounts[email] = account
+            save_accounts(path, data)
+        session.commit()
+        return response
 
-
-# ---------------------------------------------------------------------------
-# Endpoints
-# ---------------------------------------------------------------------------
 
 @router.post(
-    "/register",
-    response_model=UserResponse,
-    status_code=status.HTTP_201_CREATED,
-    summary="Register a new user",
+    "/signup", response_model=UserResponse, status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(limit_auth_requests)],
+)
+def signup(body: SignupRequest):
+    """Register a standard account with a server-assigned private workspace."""
+    return new_account(body, "analyst", f"personal-{uuid4().hex}")
+
+
+def matches_configured_secret(provided: str, configured: str) -> bool:
+    return bool(provided and configured and compare_digest(provided.encode(), configured.encode()))
+
+
+@router.post(
+    "/register", response_model=UserResponse, status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(limit_auth_requests)],
 )
 async def register(body: RegisterRequest, request: Request):
-    """
-    Create a user account.
+    """Provision an account through an authorized administrator or server operator."""
+    from starlette.concurrency import run_in_threadpool
 
-    - First user ever → automatically becomes admin (no auth required).
-    - Subsequent users → require admin JWT or X-API-Key.
-
-    The tenant_id from the request body is stored as-is and embedded in the
-    resulting JWT. It is the caller's responsibility to supply the correct
-    tenant slug for their organization.
-    """
-    from app.repositories.db import SessionLocal
-
-    with SessionLocal() as session:
-        # Check whether any user exists
-        from sqlalchemy import select, func
-        count_q = session.execute(select(func.count()).select_from(UserModel))
-        user_count: int = count_q.scalar_one()
-
-        is_first_user = user_count == 0
-
-        if is_first_user:
-            # Bootstrap protection: require ADMIN_BOOTSTRAP_TOKEN env var
-            import os
-            bootstrap_token = os.environ.get("ADMIN_BOOTSTRAP_TOKEN", "")
-            if bootstrap_token:
-                # Token is configured — verify it matches
-                provided_token = request.headers.get("X-Bootstrap-Token", "")
-                if not provided_token or provided_token != bootstrap_token:
-                    raise HTTPException(
-                        status_code=status.HTTP_403_FORBIDDEN,
-                        detail="ADMIN_BOOTSTRAP_TOKEN required to create first admin user. Set X-Bootstrap-Token header.",
-                    )
-            # If ADMIN_BOOTSTRAP_TOKEN is not set, open bootstrap is allowed
-            # (dev/test environments without the env var set)
-
-        if not is_first_user:
-            # Enforce admin auth for subsequent registrations
-            auth = request.headers.get("Authorization", "")
-            api_key_hdr = request.headers.get("X-API-Key", "")
-            from app.core.config import settings
-
-            is_admin_key = bool(api_key_hdr and api_key_hdr == settings.SECRET_KEY)
-            is_admin_jwt = False
-
-            if auth.lower().startswith("bearer "):
-                try:
-                    from fastapi.security import HTTPAuthorizationCredentials
-                    creds = HTTPAuthorizationCredentials(
-                        scheme="Bearer", credentials=auth.split(" ", 1)[1]
-                    )
-                    caller = await get_current_user(creds)
-                    is_admin_jwt = caller.is_admin()
-                except HTTPException:
-                    pass
-
-            if not (is_admin_key or is_admin_jwt):
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail="Only admins can register new users",
-                )
-
-        # Check email uniqueness
-        from sqlalchemy import select as sa_select
-        existing = session.execute(
-            sa_select(UserModel).where(UserModel.email == body.email)
-        ).scalar_one_or_none()
-        if existing:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="Email already registered",
-            )
-
-        role = "admin" if is_first_user else body.role
-        user = UserModel(
-            id=str(uuid.uuid4()),
-            email=body.email,
-            hashed_password=_hash_password(body.password),
-            role=role,
-            tenant_id=body.tenant_id,
-            is_active=True,
-            created_at=datetime.now(timezone.utc),
-        )
-        session.add(user)
-        session.commit()
-        session.refresh(user)
-
-        logger.info(
-            "User registered id=%s email=%s role=%s tenant=%s",
-            user.id, user.email, user.role, user.tenant_id,
-        )
-        return _user_to_response(user)
-
-
-@router.post(
-    "/login",
-    response_model=TokenResponse,
-    summary="Login and obtain a JWT access token",
-)
-async def login(body: LoginRequest):
-    """Authenticate with email + password, receive a signed JWT.
-
-    The JWT embeds tenant_id from the database record (authoritative).
-    Clients must use the tenant_id from the token response to initialize
-    their tenant context — it is NOT accepted as a login input field.
-    """
-    from app.repositories.db import SessionLocal
-    from sqlalchemy import select as sa_select
-    from app.core.config import settings
-
-    with SessionLocal() as session:
-        user = session.execute(
-            sa_select(UserModel).where(UserModel.email == body.email)
-        ).scalar_one_or_none()
-
-    if not user or not _verify_password(body.password, user.hashed_password):
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid email or password",
-        )
-    if not user.is_active:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Account is disabled",
-        )
-
-    # Update last_login
-    with SessionLocal() as session:
-        db_user = session.get(UserModel, user.id)
-        if db_user:
-            db_user.last_login = datetime.now(timezone.utc)
-            session.commit()
-
-    token = create_access_token(user.id, user.email, user.role, user.tenant_id)
-    expire_seconds = settings.JWT_EXPIRE_MINUTES * 60
-
-    logger.info("User logged in id=%s role=%s tenant=%s", user.id, user.role, user.tenant_id)
-    return TokenResponse(
-        access_token=token,
-        expires_in=expire_seconds,
-        user_id=user.id,
-        email=user.email,
-        role=user.role,
-        tenant_id=user.tenant_id,
+    bootstrap = matches_configured_secret(
+        request.headers.get("X-Bootstrap-Token", ""), os.environ.get("ADMIN_BOOTSTRAP_TOKEN", settings.ADMIN_BOOTSTRAP_TOKEN),
     )
+    service = matches_configured_secret(request.headers.get("X-API-Key", ""), settings.SECRET_KEY)
+    if not (bootstrap or service):
+        administrator = await verify_jwt_token(request)
+        if not administrator.is_admin() or administrator.tenant_id != body.tenant_id:
+            raise HTTPException(403, "An administrator can provision accounts only in their workspace")
+
+    return await run_in_threadpool(new_account, body, "admin" if bootstrap else body.role, body.tenant_id)
 
 
-@router.get(
-    "/me",
-    response_model=UserResponse,
-    summary="Get current user profile",
-)
-async def me(current_user: UserModel = Depends(get_current_user)):
-    return _user_to_response(current_user)
+@router.post("/login", response_model=TokenResponse, dependencies=[Depends(limit_auth_requests)])
+def login(body: LoginRequest):
+    key = body.email.casefold()
+    with account_backup() as (path, data), SessionLocal() as session:
+        account = data.accounts.get(key)
+        migrated = False
+        if account is None:
+            legacy = session.scalar(select(UserModel).where(func.lower(UserModel.email) == key).limit(1))
+            if legacy is not None:
+                account = account_from_user(legacy)
+                migrated = True
 
+        if account is None or not verify_password(body.password, account.hashed_password):
+            raise HTTPException(401, "Invalid email or password")
+        if not account.is_active:
+            raise HTTPException(403, "Account is disabled")
 
-@router.get(
-    "/",
-    response_model=List[UserResponse],
-    summary="List all users (admin only)",
-)
-async def list_users(
-    _admin: UserModel = Depends(require_role("admin")),
-):
-    from app.repositories.db import SessionLocal
-    from sqlalchemy import select as sa_select
-
-    with SessionLocal() as session:
-        users = session.execute(sa_select(UserModel).order_by(UserModel.created_at)).scalars().all()
-    return [_user_to_response(u) for u in users]
-
-
-@router.patch(
-    "/{user_id}/role",
-    response_model=UserResponse,
-    summary="Update a user's role (admin only)",
-)
-async def update_role(
-    user_id: str,
-    body: RoleUpdateRequest,
-    _admin: UserModel = Depends(require_role("admin")),
-):
-    from app.repositories.db import SessionLocal
-
-    with SessionLocal() as session:
-        user = session.get(UserModel, user_id)
-        if not user:
-            raise HTTPException(status_code=404, detail="User not found")
-        user.role = body.role
+        user = project_account(session, account)
+        user.last_login = datetime.now(timezone.utc)
+        if migrated and path is not None:
+            data.accounts[key] = account
+            save_accounts(path, data)
         session.commit()
-        session.refresh(user)
-        return _user_to_response(user)
+        token = create_access_token(user.id, user.email, user.role, user.tenant_id)
+        return TokenResponse(
+            access_token=token, expires_in=settings.JWT_EXPIRE_MINUTES * 60,
+            user_id=user.id, email=user.email, role=user.role, tenant_id=user.tenant_id,
+        )
 
 
-@router.delete(
-    "/{user_id}",
-    status_code=status.HTTP_204_NO_CONTENT,
-    summary="Deactivate a user (admin only)",
-)
-async def deactivate_user(
-    user_id: str,
-    _admin: UserModel = Depends(require_role("admin")),
-):
-    from app.repositories.db import SessionLocal
+@router.get("/me", response_model=UserResponse)
+def me(current_user: UserModel = Depends(get_current_user)):
+    return user_response(current_user)
 
+
+@router.get("/", response_model=list[UserResponse])
+def list_users(admin: UserModel = Depends(require_role("admin"))):
     with SessionLocal() as session:
-        user = session.get(UserModel, user_id)
-        if not user:
-            raise HTTPException(status_code=404, detail="User not found")
-        user.is_active = False
+        users = session.scalars(select(UserModel).where(
+            UserModel.tenant_id == admin.tenant_id,
+        ).order_by(UserModel.created_at))
+        return [user_response(user) for user in users]
+
+
+def update_user(user_id: str, admin: UserModel, *, role: Role | None = None, deactivate: bool = False):
+    with account_backup() as (path, data), SessionLocal() as session:
+        user = session.get(UserModel, user_id, with_for_update=True)
+        if user is None or user.tenant_id != admin.tenant_id:
+            raise HTTPException(404, "User not found")
+        key = user.email.casefold()
+        account = data.accounts.get(key) or account_from_user(user)
+        if role is not None:
+            account.role = role
+        if deactivate:
+            account.is_active = False
+        user = project_account(session, account)
+        session.flush()
+        if path is not None:
+            data.accounts[key] = account
+            save_accounts(path, data)
+        response = user_response(user)
         session.commit()
+        return response
+
+
+@router.patch("/{user_id}/role", response_model=UserResponse)
+def update_role(user_id: str, body: RoleUpdateRequest, admin: UserModel = Depends(require_role("admin"))):
+    return update_user(user_id, admin, role=body.role)
+
+
+@router.delete("/{user_id}", status_code=status.HTTP_204_NO_CONTENT)
+def deactivate_user(user_id: str, admin: UserModel = Depends(require_role("admin"))):
+    update_user(user_id, admin, deactivate=True)

@@ -12,14 +12,19 @@ Design principles:
 
 from __future__ import annotations
 
+import json
 import logging
 from datetime import datetime, timezone
-from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
-from app.api.auth import verify_api_key_or_jwt
+from sqlalchemy import select, text
+
+from app.api.auth import require_case_writer, verify_api_key_or_jwt
+from app.models.schema import CaseModel, EvidenceModel
+from app.models.user_model import UserModel
+from app.repositories.db import SessionLocal
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -27,153 +32,81 @@ router = APIRouter()
 
 class AnnotateRequest(BaseModel):
     note: str = Field(..., min_length=1, max_length=2000, description="Analyst annotation text")
-    author: str = Field(..., min_length=1, max_length=255, description="Analyst identifier")
+    author: str | None = Field(None, max_length=255, deprecated=True)
 
 
 class VerifyRequest(BaseModel):
     state: str = Field(..., pattern="^(VERIFIED|DISPUTED|UNVERIFIED)$")
-    author: str = Field(..., min_length=1, max_length=255)
+    author: str | None = Field(None, max_length=255, deprecated=True)
 
 
-def _auth_context(auth):
-    """Extract tenant_id, user_id, is_admin from auth dependency result."""
-    if isinstance(auth, str):
-        return None, None, True  # API-key
-    return auth.tenant_id, auth.id, auth.can_read_all()
+def _visible_evidence(session, evidence_id: str, auth: str | UserModel, *, lock: bool = False) -> EvidenceModel:
+    query = select(EvidenceModel).join(CaseModel, CaseModel.case_id == EvidenceModel.case_id).where(
+        EvidenceModel.evidence_id == evidence_id,
+        EvidenceModel.tenant_id == CaseModel.tenant_id,
+    )
+    if not isinstance(auth, str):
+        query = query.where(CaseModel.tenant_id == auth.tenant_id)
+        if not auth.can_read_all():
+            query = query.where(CaseModel.user_id == auth.id)
+    if lock:
+        query = query.with_for_update(of=EvidenceModel)
+    evidence = session.scalar(query)
+    if evidence is None:
+        raise HTTPException(404, "Evidence not found")
+    return evidence
 
 
-def _check_evidence_access(ev, case, tenant_id, user_id, is_admin):
-    """Raise 404 if the caller cannot access this evidence item."""
-    if ev is None:
-        raise HTTPException(status_code=404, detail="Evidence not found")
-    if case is None:
-        raise HTTPException(status_code=404, detail="Evidence not found")
-    if tenant_id and not is_admin and case.user_id != user_id:
-        raise HTTPException(status_code=404, detail="Evidence not found")
+def _serialize(evidence: EvidenceModel) -> dict:
+    raw = evidence.raw_json or {}
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            raw = {}
+    return {
+        **raw,
+        "annotations": evidence.annotations or [],
+        "verification_state": evidence.verification_state or "UNVERIFIED",
+    }
 
 
-@router.post(
-    "/{evidence_id}/annotate",
-    summary="Add an analyst annotation to an evidence item",
-    description=(
-        "Appends an analyst note to the evidence item. "
-        "Raw forensic evidence (raw_json) is NEVER modified. "
-        "Annotations are append-only — they cannot be deleted."
-    ),
-)
-async def annotate_evidence(
+@router.get("/{evidence_id}", summary="Get an evidence item and its annotations")
+def get_evidence(evidence_id: str, auth=Depends(verify_api_key_or_jwt)):
+    with SessionLocal() as session:
+        return _serialize(_visible_evidence(session, evidence_id, auth))
+
+
+def _update_evidence(
     evidence_id: str,
-    body: AnnotateRequest,
-    request: Request,
-    auth=Depends(verify_api_key_or_jwt),
-):
-    from app.repositories.db import SessionLocal
-    from app.repositories.historical_repository import HistoricalRepository
-    from app.models.schema import CaseModel
-    from sqlalchemy import select as _select
+    auth: str | UserModel,
+    *,
+    note: str | None = None,
+    state: str | None = None,
+) -> dict:
+    with SessionLocal.begin() as session:
+        if session.get_bind().dialect.name == "sqlite":
+            session.execute(text("BEGIN IMMEDIATE"))
+        evidence = _visible_evidence(session, evidence_id, auth, lock=True)
 
-    tenant_id, user_id, is_admin = _auth_context(auth)
+        author = "service" if isinstance(auth, str) else auth.email
+        if note is not None:
+            evidence.annotations = [
+                *(evidence.annotations or []),
+                {"note": note, "author": author, "timestamp": datetime.now(timezone.utc).isoformat()},
+            ]
+        if state is not None:
+            evidence.verification_state = state
+            logger.info("Evidence verification updated evidence_id=%s state=%s author=%s", evidence_id, state, author)
 
-    with SessionLocal() as db:
-        repo = HistoricalRepository(db)
-        ev = repo.get_evidence_item(evidence_id, tenant_id) if tenant_id else None
-        if ev is None:
-            # Fallback for API-key (no tenant_id)
-            from app.models.schema import EvidenceModel
-            ev = db.execute(_select(EvidenceModel).where(EvidenceModel.evidence_id == evidence_id)).scalar_one_or_none()
-
-        if ev is None:
-            raise HTTPException(status_code=404, detail="Evidence not found")
-
-        case = repo.get_case(ev.case_id, tenant_id=tenant_id)
-        _check_evidence_access(ev, case, tenant_id, user_id, is_admin)
-
-        annotation = {
-            "note": body.note,
-            "author": body.author,
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-        }
-
-        import json as _json
-        raw = ev.raw_json or {}
-        if isinstance(raw, str):
-            try:
-                raw = _json.loads(raw)
-            except _json.JSONDecodeError:
-                raw = {}
-
-        ev = repo.update_evidence_annotation(evidence_id, tenant_id or "", annotation)
-        if ev is None:
-            raise HTTPException(status_code=404, detail="Evidence not found after update")
-
-        return {
-            **raw,
-            "annotations": ev.annotations or [],
-            "verification_state": ev.verification_state or "UNVERIFIED",
-        }
+        return _serialize(evidence)
 
 
-@router.post(
-    "/{evidence_id}/verify",
-    summary="Set verification state on an evidence item",
-    description=(
-        "Set the verification state to VERIFIED or DISPUTED. "
-        "Only analysts and admins can verify evidence. "
-        "Raw forensic evidence is NEVER modified."
-    ),
-)
-async def verify_evidence(
-    evidence_id: str,
-    body: VerifyRequest,
-    request: Request,
-    auth=Depends(verify_api_key_or_jwt),
-):
-    from app.repositories.db import SessionLocal
-    from app.repositories.historical_repository import HistoricalRepository
-    from sqlalchemy import select as _select
+@router.post("/{evidence_id}/annotate", summary="Append a note to forensic evidence")
+def annotate_evidence(evidence_id: str, body: AnnotateRequest, auth=Depends(require_case_writer)):
+    return _update_evidence(evidence_id, auth, note=body.note)
 
-    tenant_id, user_id, is_admin = _auth_context(auth)
 
-    # Viewers cannot verify evidence
-    if not isinstance(auth, str) and auth.role == "viewer":
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Viewers cannot verify evidence",
-        )
-
-    with SessionLocal() as db:
-        repo = HistoricalRepository(db)
-        ev = repo.get_evidence_item(evidence_id, tenant_id) if tenant_id else None
-        if ev is None:
-            from app.models.schema import EvidenceModel
-            ev = db.execute(_select(EvidenceModel).where(EvidenceModel.evidence_id == evidence_id)).scalar_one_or_none()
-
-        if ev is None:
-            raise HTTPException(status_code=404, detail="Evidence not found")
-
-        case = repo.get_case(ev.case_id, tenant_id=tenant_id)
-        _check_evidence_access(ev, case, tenant_id, user_id, is_admin)
-
-        import json as _json
-        raw = ev.raw_json or {}
-        if isinstance(raw, str):
-            try:
-                raw = _json.loads(raw)
-            except _json.JSONDecodeError:
-                raw = {}
-
-        ev = repo.update_evidence_verification(evidence_id, tenant_id or "", body.state)
-        if ev is None:
-            raise HTTPException(status_code=404, detail="Evidence not found after update")
-
-        # Log the verification action
-        logger.info(
-            "Evidence verified evidence_id=%s state=%s author=%s",
-            evidence_id, body.state, body.author,
-        )
-
-        return {
-            **raw,
-            "annotations": ev.annotations or [],
-            "verification_state": ev.verification_state or "UNVERIFIED",
-        }
+@router.post("/{evidence_id}/verify", summary="Update evidence verification status")
+def verify_evidence(evidence_id: str, body: VerifyRequest, auth=Depends(require_case_writer)):
+    return _update_evidence(evidence_id, auth, state=body.state)

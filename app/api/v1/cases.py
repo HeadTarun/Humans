@@ -17,12 +17,13 @@ Endpoints:
 from __future__ import annotations
 
 import logging
-from typing import Optional
+from enum import StrEnum
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 
-from app.api.auth import verify_api_key_or_jwt
-from app.api.jwt_auth import require_role
+from pydantic import BaseModel, field_validator
+
+from app.api.auth import require_case_writer, verify_api_key_or_jwt
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -126,58 +127,43 @@ async def get_case(
         }
 
 
+class CaseStatus(StrEnum):
+    COMPLETED = "COMPLETED"
+    INCONCLUSIVE = "INCONCLUSIVE"
+    CLOSED = "CLOSED"
+    ESCALATED = "ESCALATED"
+    FALSE_POSITIVE = "FALSE_POSITIVE"
+    TRUE_POSITIVE = "TRUE_POSITIVE"
+    UNDER_REVIEW = "UNDER_REVIEW"
+
+
+class CaseStatusUpdate(BaseModel):
+    status: CaseStatus
+
+    @field_validator("status", mode="before")
+    @classmethod
+    def normalize(cls, value: object) -> object:
+        return value.upper() if isinstance(value, str) else value
+
+
 @router.patch("/{case_id}/status", summary="Update case status")
-async def update_case_status(
+def update_case_status(
     case_id: str,
-    request: Request,
-    auth=Depends(verify_api_key_or_jwt),
+    body: CaseStatusUpdate,
+    auth=Depends(require_case_writer),
 ):
-    """
-    Update the status of a case (e.g., CLOSED, ESCALATED, FALSE_POSITIVE).
-    Only admins and analysts can update status.
-    """
     from app.repositories.db import SessionLocal
     from app.repositories.historical_repository import HistoricalRepository
-    from sqlalchemy import update as sa_update
-    from app.models.schema import CaseModel
 
     tenant_id, user_id, is_admin = _auth_context(auth)
+    with SessionLocal.begin() as db:
+        case = HistoricalRepository(db).get_case(case_id, tenant_id=tenant_id)
+        if case is None or (tenant_id and not is_admin and case.user_id != user_id):
+            raise HTTPException(404, "Case not found")
+        case.status = body.status.value
 
-    body = await request.json()
-    new_status = body.get("status")
-    if not new_status:
-        raise HTTPException(status_code=422, detail="'status' field required in request body")
-
-    ALLOWED_STATUSES = {
-        "COMPLETED", "INCONCLUSIVE", "CLOSED", "ESCALATED",
-        "FALSE_POSITIVE", "TRUE_POSITIVE", "UNDER_REVIEW",
-    }
-    if new_status.upper() not in ALLOWED_STATUSES:
-        raise HTTPException(
-            status_code=422,
-            detail=f"Invalid status. Must be one of: {sorted(ALLOWED_STATUSES)}",
-        )
-
-    with SessionLocal() as db:
-        repo = HistoricalRepository(db)
-        case = repo.get_case(case_id, tenant_id=tenant_id)
-        if not case:
-            raise HTTPException(status_code=404, detail="Case not found")
-        if tenant_id and not is_admin and case.user_id != user_id:
-            raise HTTPException(status_code=403, detail="Permission denied")
-
-        db.execute(
-            sa_update(CaseModel)
-            .where(CaseModel.case_id == case_id)
-            .values(status=new_status.upper())
-        )
-        db.commit()
-
-    logger.info(
-        "CASE_STATUS_UPDATED case_id=%s new_status=%s user_id=%s",
-        case_id, new_status.upper(), user_id or "api_key",
-    )
-    return {"case_id": case_id, "status": new_status.upper()}
+    logger.info("CASE_STATUS_UPDATED case_id=%s new_status=%s user_id=%s", case_id, body.status.value, user_id or "service")
+    return {"case_id": case_id, "status": body.status.value}
 
 
 @router.get("/{case_id}/audit", summary="Get audit trail for a case")

@@ -1,12 +1,24 @@
 from __future__ import annotations
 
+import asyncio
+import ipaddress
+import json
 import logging
 import time
-from typing import Optional
+from typing import Literal, Optional
 
-from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
+from pydantic import BaseModel, Field, ValidationError
+from sqlalchemy import select, text
 
-from app.api.auth import verify_api_key_or_jwt
+from starlette.concurrency import run_in_threadpool
+
+from app.api.auth import check_rate_limit, require_case_writer, verify_api_key_or_jwt
+from app.api.uploads import read_email_upload
+from app.contracts.common import utcnow
+from app.core.config import settings
+from app.models.user_model import UserModel
+from app.repositories.historical_repository import HistoricalRepository
 from app.contracts.result import InvestigationResult
 from app.services.evidence import EvidenceNormalizer
 from app.services.ingestion.parser import EmailParser
@@ -20,7 +32,7 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 # Stateless, safe to share across requests
-_parser = EmailParser()
+_parser = EmailParser(storage_dir=None)
 _normalizer = EvidenceNormalizer()
 _engine = InvestigationDecisionEngine()
 
@@ -35,11 +47,11 @@ _engine = InvestigationDecisionEngine()
     ),
     tags=["Investigations"],
 )
-async def list_investigations(
+def list_investigations(
     request: Request,
     auth=Depends(verify_api_key_or_jwt),
-    limit: int = 50,
-    offset: int = 0,
+    limit: int = Query(50, ge=1, le=500),
+    offset: int = Query(0, ge=0),
 ):
     """
     List investigations for the authenticated tenant.
@@ -89,7 +101,7 @@ async def list_investigations(
                     except Exception:
                         return {}
                 inv = raw.get("investigation_result", {})
-                email_artifact = inv.get("email_artifact", {})
+                email_artifact = inv.get("email_artifact") or {}
                 risk_reasons = inv.get("risk_reasons", [])
                 summary = risk_reasons[0] if risk_reasons else None
                 return {
@@ -149,7 +161,7 @@ async def list_investigations(
 async def analyze_email(
     request: Request,
     file: UploadFile = File(..., description="Raw .eml file to investigate"),
-    auth=Depends(verify_api_key_or_jwt),
+    auth=Depends(require_case_writer),
 ) -> InvestigationResult:
     """
     Full investigation pipeline for a single email.
@@ -167,119 +179,90 @@ async def analyze_email(
         6. Upload raw .eml to Supabase Storage (best-effort)
     """
     request_started = time.perf_counter()
+    raw_bytes = await read_email_upload(file)
+    stage, result = await _run_investigation(raw_bytes, auth, request_started)
 
-    # Resolve user_id and tenant_id from JWT auth (fallback for API-key auth)
-    user_id: Optional[str] = None
-    tenant_id: str = "default_tenant"
-    if not isinstance(auth, str):
-        # auth is a UserModel — use authoritative tenant from the DB record
-        user_id = auth.id
-        tenant_id = auth.tenant_id
-
-    if not file.filename:
-        raise HTTPException(status_code=400, detail="Filename not provided")
-
-    MAX_UPLOAD_BYTES = 10_000_000  # 10 MB limit
-    raw_bytes = await file.read()
-    if not raw_bytes:
-        raise HTTPException(status_code=400, detail="Empty file")
-    if len(raw_bytes) > MAX_UPLOAD_BYTES:
-        raise HTTPException(status_code=413, detail="File too large")
-
-    try:
-        # Stage 1: Parse
-        parsed_email = _parser.parse(raw_bytes)
-
-        # Stage 2: Normalize
-        package = _normalizer.normalize(parsed_email)
-
-        # Stage 3: Investigate
-        stage1_result = await _engine.run_stage1(package, started_at=request_started)
-
-        # Stage 4: Risk assessment → final result
-        result = to_investigation_result(stage1_result)
-
-        # ------------------------------------------------------------------
-        # Stage 5: Persistence (best-effort) — SKIPPED in demo mode
-        # ------------------------------------------------------------------
-        from app.core.config import settings as _app_settings
-        eml_sha256: Optional[str] = None
-        eml_storage_path: Optional[str] = None
-
-        if not _app_settings.DEMO_MODE:
+    if not settings.DEMO_MODE:
+        await _persist_run(stage, result, auth)
+        from app.integrations.eml_storage import eml_storage
+        if eml_storage.enabled:
             try:
-                from app.repositories.async_persistence import (
-                    ASYNC_PERSISTENCE_ENABLED,
-                    persist_investigation,
-                )
-                if ASYNC_PERSISTENCE_ENABLED:
-                    await persist_investigation(
-                        result,
-                        stage1_result.all_evidence,
-                        stage1_result.audit_logger.records,
-                        user_id=user_id,
-                        tenant_id=tenant_id,
+                sha256 = await eml_storage.upload_eml(result.investigation_id, raw_bytes)
+                if sha256:
+                    await run_in_threadpool(
+                        _patch_case_eml_fields, result.investigation_id, sha256,
+                        eml_storage.storage_path(result.investigation_id),
                     )
-                else:
-                    from app.repositories.db import SessionLocal
-                    from app.repositories.historical_repository import HistoricalRepository
-                    with SessionLocal() as _session:
-                        HistoricalRepository(_session).save_investigation(
-                            result,
-                            stage1_result.all_evidence,
-                            stage1_result.audit_logger.records,
-                            user_id=user_id,
-                            tenant_id=tenant_id,
-                        )
-            except Exception as exc:  # noqa: BLE001
-                logger.error(
-                    "PERSISTENCE_FAILED case=%s type=%s detail=%s",
-                    result.investigation_id,
-                    type(exc).__name__,
-                    exc,
-                    exc_info=True,
-                )
-                raise HTTPException(
-                    status_code=500,
-                    detail=f"Investigation completed but persistence failed: {exc}",
-                ) from exc
+            except Exception:
+                logger.exception("EML_STORAGE_FAILED case=%s", result.investigation_id)
+    return result
 
-            # ------------------------------------------------------------------
-            # Stage 6: Raw .eml upload to Supabase Storage (best-effort)
-            # ------------------------------------------------------------------
-            try:
-                from app.integrations.eml_storage import eml_storage
-                if eml_storage.enabled:
-                    eml_sha256 = await eml_storage.upload_eml(
-                        result.investigation_id, raw_bytes
-                    )
-                    if eml_sha256:
-                        eml_storage_path = eml_storage.storage_path(result.investigation_id)
-                        _patch_case_eml_fields(
-                            result.investigation_id, eml_sha256, eml_storage_path
-                        )
-            except Exception as exc:  # noqa: BLE001
-                logger.error(
-                    "EML_STORAGE_FAILED case=%s type=%s detail=%s",
-                    result.investigation_id,
-                    type(exc).__name__,
-                    exc,
-                )
-        else:
-            logger.info(
-                "DEMO_MODE: skipping persistence and EML storage for case=%s",
-                result.investigation_id,
+
+def _visible_case(repo: HistoricalRepository, case_id: str, auth: str | UserModel):
+    tenant_id = None if isinstance(auth, str) else auth.tenant_id
+    case = repo.get_case(case_id, tenant_id=tenant_id)
+    if case is None or (
+        not isinstance(auth, str) and not auth.can_read_all() and case.user_id != auth.id
+    ):
+        raise HTTPException(404, "Investigation not found")
+    return case
+
+
+def _report_payload(entry) -> dict:
+    raw = entry.raw_json if entry else None
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except json.JSONDecodeError:
+            return {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def _parse_and_normalize(raw_bytes: bytes):
+    parsed = _parser.parse(raw_bytes)
+    if parsed.parsing_status == "error":
+        raise HTTPException(422, "Unable to parse the email")
+    return _normalizer.normalize(parsed)
+
+
+async def _run_investigation(
+    raw_bytes: bytes,
+    auth: str | UserModel,
+    started_at: float,
+    *,
+    original_case_id: str | None = None,
+):
+    package = await run_in_threadpool(_parse_and_normalize, raw_bytes)
+    service = isinstance(auth, str)
+    stage = await _engine.run_stage1(
+        package, original_case_id=original_case_id, started_at=started_at,
+        tenant_id="default_tenant" if service else auth.tenant_id,
+        history_user_id=None if service or auth.can_read_all() else auth.id,
+    )
+    return stage, to_investigation_result(stage)
+
+
+async def _persist_run(stage, result: InvestigationResult, auth: str | UserModel):
+    from app.repositories.async_persistence import ASYNC_PERSISTENCE_ENABLED, persist_investigation
+
+    ownership = {
+        "user_id": None if isinstance(auth, str) else auth.id,
+        "tenant_id": "default_tenant" if isinstance(auth, str) else auth.tenant_id,
+        "original_case_id": stage.state.original_case_id,
+        "eml_sha256": stage.package.email_sha256,
+    }
+    if ASYNC_PERSISTENCE_ENABLED:
+        await persist_investigation(result, stage.all_evidence, stage.audit_logger.records, **ownership)
+        return
+
+    def persist_sync():
+        from app.repositories.db import SessionLocal
+        with SessionLocal() as session:
+            HistoricalRepository(session).save_investigation(
+                result, stage.all_evidence, stage.audit_logger.records, **ownership,
             )
 
-        return result
-
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-    except Exception as exc:
-        raise HTTPException(
-            status_code=500,
-            detail=f"Investigation failed: {type(exc).__name__}: {exc}",
-        ) from exc
+    await run_in_threadpool(persist_sync)
 
 
 def _patch_case_eml_fields(
@@ -300,7 +283,7 @@ def _patch_case_eml_fields(
 
 
 @router.get("/{investigation_id}", summary="Get investigation summary")
-async def get_investigation(
+def get_investigation(
     investigation_id: str,
     request: Request,
     auth=Depends(verify_api_key_or_jwt),
@@ -374,6 +357,7 @@ async def get_investigation(
             missing_evidence = investigation_result.get("missing_evidence", [])
             stop_reason = investigation_result.get("stop_reason")
             iteration_count = investigation_result.get("iteration_count", 0)
+        email_artifact = (investigation_result or {}).get("email_artifact") or {}
 
         return {
             "case_id": case.case_id,
@@ -386,6 +370,7 @@ async def get_investigation(
             "user_id": case.user_id,
             "original_case_id": case.original_case_id,
             "eml_sha256": case.eml_sha256,
+            "original_available": bool(case.eml_storage_path),
             "eml_storage_path": case.eml_storage_path if is_admin else None,
             # Enriched from InvestigationResult
             "geolocation": geolocation,
@@ -396,11 +381,15 @@ async def get_investigation(
             "missing_evidence": missing_evidence,
             "stop_reason": stop_reason,
             "iteration_count": iteration_count,
+            "subject": email_artifact.get("subject"),
+            "sender": email_artifact.get("sender"),
+            "recipient": (email_artifact.get("recipients") or [None])[0],
+            "origin_ip": (investigation_result or {}).get("origin_ip"),
         }
 
 
 @router.get("/{investigation_id}/evidence", summary="Get investigation evidence")
-async def get_evidence(
+def get_evidence(
     investigation_id: str,
     request: Request,
     auth=Depends(verify_api_key_or_jwt),
@@ -456,7 +445,7 @@ async def get_evidence(
 
 
 @router.get("/{investigation_id}/report", summary="Get investigation forensic report")
-async def get_report(
+def get_report(
     investigation_id: str,
     request: Request,
     auth=Depends(verify_api_key_or_jwt),
@@ -480,17 +469,9 @@ async def get_report(
 
     with SessionLocal() as db:
         repo = HistoricalRepository(db)
-        case = repo.get_case(investigation_id)
-        if not case:
-            raise HTTPException(status_code=404, detail="Investigation not found")
+        case = _visible_case(repo, investigation_id, auth)
 
-        # RBAC visibility
-        if not isinstance(auth, str):
-            user = auth
-            if not user.can_read_all() and case.user_id != user.id:
-                raise HTTPException(status_code=404, detail="Investigation not found")
-
-        evidence_records = repo.get_evidence_by_case(investigation_id)
+        evidence_records = repo.get_evidence_by_case(investigation_id, tenant_id=case.tenant_id)
         persisted_report = repo.get_report(investigation_id)
 
     # ------------------------------------------------------------------
@@ -541,6 +522,7 @@ async def get_report(
             f"Analyst review recommended."
         )
 
+    saved_result = _report_payload(persisted_report).get("investigation_result") or {}
     report = {
         "report_type": "FORENSIC_INVESTIGATION_REPORT",
         "generated_at": datetime.now(timezone.utc).isoformat(),
@@ -554,9 +536,25 @@ async def get_report(
             "confidence": confidence,
             "status": case.status,
             "created_at": case.created_at.isoformat() if case.created_at else None,
+            "eml_sha256": case.eml_sha256,
+            "original_available": bool(case.eml_storage_path),
         },
-        "geolocation": ((persisted_report.raw_json or {}).get("investigation_result", {}).get("geolocation", []) if persisted_report else []),
-        "content_analysis": ((persisted_report.raw_json or {}).get("investigation_result", {}).get("content_analysis") if persisted_report else None),
+        "email_artifact": saved_result.get("email_artifact"),
+        "origin_ip": saved_result.get("origin_ip"),
+        "origin_basis": saved_result.get("origin_basis"),
+        "geolocation": _map_geolocation(saved_result.get("geolocation", [])),
+        "relay_lookup_available": (
+            settings.GEOLOCATION_EXTERNAL_ENABLED
+            and not isinstance(auth, str) and auth.can_create() and case.user_id == auth.id
+            and bool(_missing_relay_locations(saved_result.get("geolocation", []), saved_result.get("origin_ip")))
+        ),
+        "content_analysis": saved_result.get("content_analysis"),
+        "audit_chain_last_hash": saved_result.get("audit_chain_last_hash"),
+        "risk_reasons": saved_result.get("risk_reasons", []),
+        "attack_hypotheses": saved_result.get("attack_hypotheses", []),
+        "tools_used": saved_result.get("tools_used", []),
+        "tools_failed": saved_result.get("tools_failed", []),
+        "missing_evidence": saved_result.get("missing_evidence", []),
 
         # Full evidence list with types/sources (§38 requirement)
         "evidence_summary": {
@@ -583,27 +581,9 @@ async def get_report(
         "groq_status": "NOT_ATTEMPTED",
     }
 
-    # ------------------------------------------------------------------
-    # Optional Groq augmentation
-    # Per §5 P2: "Groq unavailable → GROQ_UNAVAILABLE → deterministic
-    # fallback explanation" — never block the whole report on Groq.
-    # ------------------------------------------------------------------
-    try:
-        import os
-        groq_key = app_settings.GROQ_API_KEY
-        if groq_key and groq_key not in ("", "your-groq-api-key-here"):
-            report["groq_status"] = "GROQ_AVAILABLE_NOT_INVOKED"
-            # Full Groq narrative invocation is deferred to a future
-            # implementation milestone. The deterministic report above is
-            # always complete and correct without it.
-        else:
-            report["groq_status"] = "GROQ_UNAVAILABLE"
-            report["groq_narrative"] = deterministic_summary  # fallback
-    except Exception as groq_exc:  # noqa: BLE001
-        logger.warning(
-            "Groq check failed for report %s: %s",
-            investigation_id, groq_exc
-        )
+    if settings.REASONING_ENABLED and settings.GROQ_API_KEY:
+        report["groq_status"] = "GROQ_AVAILABLE_NOT_INVOKED"
+    else:
         report["groq_status"] = "GROQ_UNAVAILABLE"
         report["groq_narrative"] = deterministic_summary
 
@@ -622,148 +602,40 @@ async def get_report(
 )
 async def reinvestigate(
     investigation_id: str,
-    request: Request,
     file: UploadFile = File(..., description="Raw .eml file to re-investigate"),
-    auth=Depends(verify_api_key_or_jwt),
+    auth=Depends(require_case_writer),
 ):
-    """
-    Starts a new investigation run with lineage back to the original case.
+    from app.repositories.db import SessionLocal
 
-    Architecture:
-      - Original investigation_id remains immutable in DB.
-      - A new case_id is generated for this re-run.
-      - The new CaseModel.original_case_id points to the original investigation.
-      - Full investigation pipeline is re-executed from scratch.
-    """
-    request_started = time.perf_counter()
+    if settings.DEMO_MODE:
+        raise HTTPException(404, "Reinvestigation is unavailable in demo mode")
 
-    # Demo mode: no previous cases exist, reinvestigation is not applicable.
-    from app.core.config import settings as _app_settings
-    if _app_settings.DEMO_MODE:
-        raise HTTPException(
-            status_code=404,
-            detail="Reinvestigation is not available in demo mode (no persisted cases)",
-        )
+    def verify_original():
+        with SessionLocal() as session:
+            _visible_case(HistoricalRepository(session), investigation_id, auth)
 
-    # Validate the .eml upload
-    MAX_UPLOAD_BYTES = 10_000_000
-    raw_bytes = await file.read()
-    if not raw_bytes:
-        raise HTTPException(status_code=400, detail="Empty file")
-    if len(raw_bytes) > MAX_UPLOAD_BYTES:
-        raise HTTPException(status_code=413, detail="File too large")
-
-    # Verify original case exists (prevents dangling lineage references)
-    try:
-        from app.repositories.db import SessionLocal
-        from app.repositories.historical_repository import HistoricalRepository
-        with SessionLocal() as db:
-            original_case = HistoricalRepository(db).get_case(investigation_id)
-    except Exception as lookup_exc:
-        logger.warning(
-            "Could not verify original case %s during reinvestigation: %s",
-            investigation_id, type(lookup_exc).__name__,
-        )
-        original_case = None  # non-blocking — proceed anyway
-
-    if original_case is None:
-        raise HTTPException(
-            status_code=404,
-            detail=f"Original investigation '{investigation_id}' not found",
-        )
-
-    try:
-        # Parse and normalize the uploaded .eml
-        parsed_email = _parser.parse(raw_bytes)
-        package = _normalizer.normalize(parsed_email)
-
-        # Wire to the existing reinvestigation service.
-        # start_reinvestigation() requires the EmailEvidencePackage directly;
-        # it generates a new case_id internally and references original_case_id.
-        from app.services.investigation.reinvestigation import start_reinvestigation
-        from app.services.investigation import to_investigation_result
-
-        reinv_result, final_state = await start_reinvestigation(
-            original_case_id=investigation_id,
-            reason="analyst_requested",
-            requested_by="api",
-            original_package=package,
-        )
-
-        # Build the full result from the completed stage1 state
-        # (start_reinvestigation returns (ReinvestigationResult, InvestigationState)
-        # but we need the full Stage1Result for to_investigation_result).
-        # We run stage1 directly here via the shared engine so we get the Stage1Result.
-        stage1_result = await _engine.run_stage1(
-            package,
-            original_case_id=investigation_id,
-            started_at=request_started,
-        )
-        result = to_investigation_result(stage1_result)
-
-        # Persist the new investigation (best-effort, same as analyze_email)
-        try:
-            from app.repositories.async_persistence import (
-                ASYNC_PERSISTENCE_ENABLED,
-                persist_investigation,
-            )
-            if ASYNC_PERSISTENCE_ENABLED:
-                await persist_investigation(
-                    result,
-                    stage1_result.all_evidence,
-                    stage1_result.audit_logger.records,
-                )
-            else:
-                from app.repositories.db import SessionLocal
-                from app.repositories.historical_repository import HistoricalRepository
-                with SessionLocal() as _session:
-                    repo = HistoricalRepository(_session)
-                    repo.save_case(
-                        result.investigation_id,
-                        result.status.value,
-                        result=result,
-                        original_case_id=investigation_id,
-                    )
-                    repo.save_investigation(
-                        result,
-                        stage1_result.all_evidence,
-                        stage1_result.audit_logger.records,
-                    )
-        except Exception as persist_exc:
-            logger.error(
-                "REINVESTIGATION_PERSISTENCE_FAILED new_case=%s original=%s type=%s detail=%s",
-                result.investigation_id, investigation_id,
-                type(persist_exc).__name__, persist_exc,
-                exc_info=True,
-            )
-
-        return {
-            "new_investigation_id": result.investigation_id,
-            "original_investigation_id": investigation_id,
-            "verdict": result.verdict.value,
-            "risk_score": result.risk_score,
-            "confidence": result.confidence,
-            "status": result.status.value,
-            "stop_reason": result.stop_reason.value if result.stop_reason else None,
-        }
-
-    except HTTPException:
-        raise
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-    except Exception as exc:
-        raise HTTPException(
-            status_code=500,
-            detail=f"Reinvestigation failed: {type(exc).__name__}: {exc}",
-        ) from exc
+    started_at = time.perf_counter()
+    await run_in_threadpool(verify_original)
+    content = await read_email_upload(file)
+    stage, result = await _run_investigation(content, auth, started_at, original_case_id=investigation_id)
+    await _persist_run(stage, result, auth)
+    return {
+        "new_investigation_id": result.investigation_id,
+        "original_investigation_id": investigation_id,
+        "verdict": result.verdict.value,
+        "risk_score": result.risk_score,
+        "confidence": result.confidence,
+        "status": result.status.value,
+        "stop_reason": result.stop_reason.value if result.stop_reason else None,
+    }
 
 
 @router.get("/{investigation_id}/timeline", summary="Get investigation timeline")
-async def get_timeline(
+def get_timeline(
     investigation_id: str,
     request: Request,
     auth=Depends(verify_api_key_or_jwt),
-    limit: int = 100,
+    limit: int = Query(100, ge=1, le=500),
 ):
     """
     Return timeline events derived from audit records and evidence timestamps.
@@ -809,7 +681,10 @@ async def get_timeline(
             "event_id": rec.hash_self[:16],
             "event_type": "AUDIT",
             "timestamp": rec.timestamp.isoformat() if rec.timestamp else None,
-            "summary": raw.get("action", raw.get("step", f"Investigation step {rec.step}")),
+            "summary": " · ".join(str(value) for value in (
+                raw.get("action") or raw.get("event_type") or f"Investigation step {rec.step}",
+                raw.get("tool"), raw.get("reason_code"), raw.get("stop_reason"),
+            ) if value),
             "severity": "INFO",
             "source": "AUDIT_CHAIN",
             "evidence_hash": rec.hash_self,
@@ -854,11 +729,11 @@ async def get_timeline(
 
 
 @router.get("/{investigation_id}/graph", summary="Get investigation entity-relationship graph")
-async def get_graph(
+def get_graph(
     investigation_id: str,
     request: Request,
     auth=Depends(verify_api_key_or_jwt),
-    max_depth: int = 2,
+    max_depth: int = Query(2, ge=1, le=5),
     center_node_id: Optional[str] = None,
 ):
     """
@@ -902,7 +777,7 @@ async def get_graph(
 
 
 @router.get("/{investigation_id}/graph/expand/{node_id}", summary="Expand a graph node")
-async def expand_graph_node(
+def expand_graph_node(
     investigation_id: str,
     node_id: str,
     request: Request,
@@ -946,11 +821,11 @@ async def expand_graph_node(
 
 
 @router.get("/{investigation_id}/related", summary="Get related cases sharing indicators")
-async def get_related_cases(
+def get_related_cases(
     investigation_id: str,
     request: Request,
     auth=Depends(verify_api_key_or_jwt),
-    limit: int = 10,
+    limit: int = Query(10, ge=1, le=100),
 ):
     """
     Return cases in the same tenant that share at least one indicator with this case.
@@ -978,13 +853,13 @@ async def get_related_cases(
         if not is_admin and case.user_id != user_id:
             raise HTTPException(status_code=404, detail="Investigation not found")
 
-        related = repo.find_related_cases(investigation_id, tenant_id, limit=limit)
+        related = repo.find_related_cases(investigation_id, tenant_id, limit=limit, user_id=None if is_admin else user_id)
 
     return {"related_cases": related}
 
 
 @router.get("/{investigation_id}/email-entity", summary="Get email entity metadata")
-async def get_email_entity(
+def get_email_entity(
     investigation_id: str,
     request: Request,
     auth=Depends(verify_api_key_or_jwt),
@@ -1026,7 +901,7 @@ async def get_email_entity(
             raise HTTPException(status_code=404, detail="Email entity data not parseable")
 
     inv_result = raw.get("investigation_result", {})
-    email_artifact = inv_result.get("email_artifact", {})
+    email_artifact = inv_result.get("email_artifact") or {}
     content_analysis = inv_result.get("content_analysis", {})
 
     return {
@@ -1055,7 +930,7 @@ async def get_email_entity(
 
 
 @router.get("/{investigation_id}/geolocation", summary="Get geographic activity hops")
-async def get_geolocation(
+def get_geolocation(
     investigation_id: str,
     request: Request,
     auth=Depends(verify_api_key_or_jwt),
@@ -1064,7 +939,6 @@ async def get_geolocation(
     Return geolocation data for all IP hops identified during investigation.
     Derived from the stored InvestigationResult geolocation field.
     """
-    import json as _json
     from app.repositories.db import SessionLocal
     from app.repositories.historical_repository import HistoricalRepository
 
@@ -1086,19 +960,12 @@ async def get_geolocation(
 
         report_model = repo.get_report(investigation_id)
 
-    if not report_model or not report_model.raw_json:
-        return {"hops": []}
+    result = _report_payload(report_model).get("investigation_result") or {}
+    return {"hops": _map_geolocation(result.get("geolocation", []))}
 
-    raw = report_model.raw_json
-    if isinstance(raw, str):
-        try:
-            raw = _json.loads(raw)
-        except _json.JSONDecodeError:
-            return {"hops": []}
 
-    geolocation = raw.get("investigation_result", {}).get("geolocation", [])
-
-    # Enrich each hop with lat/lng if missing (derived from country_code centroid)
+def _map_geolocation(geolocation: list[dict]) -> list[dict]:
+    """Expose a map point with explicit accuracy when only a country is known."""
     _CENTROIDS: dict = {
         "US": (-98.5, 39.5), "GB": (-1.0, 52.0), "DE": (10.0, 51.0), "FR": (2.5, 46.5),
         "RU": (60.0, 60.0), "CN": (104.0, 35.0), "IN": (78.9, 20.6), "JP": (138.0, 36.0),
@@ -1117,21 +984,99 @@ async def get_geolocation(
 
     enriched = []
     for hop in geolocation:
-        hop_dict = dict(hop) if not isinstance(hop, dict) else hop.copy()
+        hop_dict = dict(hop)
         cc = (hop_dict.get("country_code") or "").upper()
-        # Only add lat/lng if they are genuinely missing
-        has_lat = hop_dict.get("lat") is not None or hop_dict.get("latitude") is not None
-        has_lng = hop_dict.get("lng") is not None or hop_dict.get("longitude") is not None
-        if cc and not (has_lat and has_lng) and cc in _CENTROIDS:
+        lat = hop_dict.get("latitude") if hop_dict.get("latitude") is not None else hop_dict.get("lat")
+        lng = hop_dict.get("longitude") if hop_dict.get("longitude") is not None else hop_dict.get("lng")
+        if (isinstance(lat, (int, float)) and isinstance(lng, (int, float))
+                and -90 <= lat <= 90 and -180 <= lng <= 180):
+            hop_dict.update(lat=lat, lng=lng, map_precision="provider_estimate")
+        elif cc in _CENTROIDS:
             lng, lat = _CENTROIDS[cc]
-            hop_dict["lat"] = lat
-            hop_dict["lng"] = lng
-        elif has_lat and not hop_dict.get("lat"):
-            hop_dict["lat"] = hop_dict.get("latitude")
-            hop_dict["lng"] = hop_dict.get("longitude")
+            hop_dict.update(lat=lat, lng=lng, map_precision="country_center")
+        else:
+            hop_dict.update(lat=None, lng=None, map_precision=None)
         enriched.append(hop_dict)
 
-    return {"hops": enriched}
+    return enriched
+
+
+def _missing_relay_locations(hops: list[dict], origin_ip: str | None) -> list[str]:
+    candidates = set()
+    for hop in _map_geolocation(hops):
+        ip = hop.get("ip")
+        if not ip or "%" in ip or hop["map_precision"] == "provider_estimate":
+            continue
+        try:
+            address = ipaddress.ip_address(ip)
+        except ValueError:
+            continue
+        if address.is_global and not address.is_multicast:
+            candidates.add(str(address))
+    return sorted(candidates, key=lambda ip: (ip != origin_ip, ip))[:4]
+
+
+class RelayLookupRequest(BaseModel):
+    share_public_relay_ips: Literal[True]
+
+
+@router.post("/{investigation_id}/geolocation", summary="Locate public sending relays with consent")
+async def locate_relays(investigation_id: str, body: RelayLookupRequest, request: Request, auth=Depends(require_case_writer)):
+    if isinstance(auth, str):
+        raise HTTPException(403, "Sign in to locate public relay IPs")
+    if not settings.GEOLOCATION_EXTERNAL_ENABLED:
+        raise HTTPException(503, "External geolocation is disabled")
+    check_rate_limit(request, scope="relay-geolocation", principal=auth.id)
+    from app.models.schema import ReportModel
+    from app.repositories.db import SessionLocal
+    from app.services.intelligence.geoip import get_geolocation_manager
+
+    def read_candidates():
+        with SessionLocal() as db:
+            repo = HistoricalRepository(db)
+            case = _visible_case(repo, investigation_id, auth)
+            if case.user_id != auth.id:
+                raise HTTPException(403, "Only the case owner can authorize relay lookups")
+            result = _report_payload(repo.get_report(investigation_id)).get("investigation_result") or {}
+            return _missing_relay_locations(result.get("geolocation", []), result.get("origin_ip"))
+
+    candidates = await run_in_threadpool(read_candidates)
+    manager = get_geolocation_manager()
+    locations = await asyncio.gather(*(manager.lookup(ip, max_external_calls=3) for ip in candidates))
+    found = {location.ip: location for location in locations if location.success}
+
+    def save_locations():
+        with SessionLocal() as db:
+            case = _visible_case(HistoricalRepository(db), investigation_id, auth)
+            if case.user_id != auth.id:
+                raise HTTPException(403, "Only the case owner can authorize relay lookups")
+            report = db.scalar(select(ReportModel).where(ReportModel.case_id == case.case_id).with_for_update())
+            if report is None or not found:
+                return 0
+            raw = _report_payload(report)
+            result = dict(raw.get("investigation_result") or {})
+            observed_at = utcnow().isoformat()
+            updated = []
+            matched = 0
+            for hop in result.get("geolocation", []):
+                location = found.get(hop.get("ip"))
+                if location is None:
+                    updated.append(hop)
+                    continue
+                matched += 1
+                fields = location.model_dump(include={
+                    "latitude", "longitude", "country", "country_code", "region", "city", "asn", "source", "provider", "success",
+                }, exclude_none=True)
+                observations = list(hop.get("provider_observations") or [])
+                if not any(item.get("provider") == location.provider for item in observations):
+                    observations.append({"provider": location.provider, "success": True, "timestamp": observed_at})
+                updated.append({**hop, **fields, "unavailable_reason": None, "provider_observations": observations})
+            result["geolocation"] = updated
+            report.raw_json = {**raw, "investigation_result": result}
+            db.commit()
+            return matched
+
+    return {"attempted": len(candidates), "located_hops": await run_in_threadpool(save_locations)}
 
 
 @router.get("/{investigation_id}/artifact", summary="Download original .eml artifact")
@@ -1328,6 +1273,10 @@ async def _demo_reasoning(investigation_id: str, request: Request, app_settings)
 
 
 
+class ReasoningQuestion(BaseModel):
+    user_query: str | None = Field(default=None, max_length=1000)
+
+
 @router.post(
     "/{investigation_id}/reason",
     summary="Request reasoning analysis for an investigation",
@@ -1381,18 +1330,10 @@ async def request_reasoning(
 
     with SessionLocal() as db:
         repo = HistoricalRepository(db)
-        case = repo.get_case(investigation_id)
-        if not case:
-            raise HTTPException(status_code=404, detail="Investigation not found")
-
-        # RBAC: non-admin JWT users can only access their own cases
-        if not isinstance(auth, str):
-            user = auth
-            if not user.can_read_all() and case.user_id != user.id:
-                raise HTTPException(status_code=404, detail="Investigation not found")
+        case = _visible_case(repo, investigation_id, auth)
 
         # Load evidence
-        evidence_records = repo.get_evidence_by_case(investigation_id)
+        evidence_records = repo.get_evidence_by_case(investigation_id, tenant_id=case.tenant_id)
 
         # Load full InvestigationResult from ReportModel for rich state
         report_model = repo.get_report(investigation_id)
@@ -1490,49 +1431,37 @@ async def request_reasoning(
 
     snapshot = build_reasoning_snapshot(state, evidence_store)
 
-    # Allow custom question from UI
-    try:
-        body_bytes = await request.body()
-        if body_bytes:
-            ctx = json.loads(body_bytes)
-            user_q = ctx.get("user_query")
-            if user_q:
-                snapshot.user_query = str(user_q)[:1000]
-    except Exception:
-        pass
+    body = await request.body()
+    if body:
+        try:
+            question = ReasoningQuestion.model_validate_json(body)
+        except ValidationError:
+            raise HTTPException(422, "Enter a question of up to 1000 characters") from None
+        snapshot = snapshot.model_copy(update={"user_query": question.user_query})
 
     snapshot_hash = snapshot.compute_hash()
 
 
-    # --- Audit: log attempt ---
-    from app.services.investigation.audit_logger import AuditLogger
+    from app.contracts.reasoning import ReasoningUnavailable
     from app.services.reasoning.prompts import PROMPT_VERSION
 
-    audit = AuditLogger(case_id=investigation_id)
-    audit.log_reasoning_attempt(
-        snapshot_hash=snapshot_hash,
-        model=app_settings.GROQ_REASONING_MODEL,
-        prompt_version=PROMPT_VERSION,
-    )
-
-    # --- Execute reasoning ---
-    import time as _time
-    _start = _time.monotonic()
-
-    from app.contracts.reasoning import ReasoningUnavailable
-
+    audit_fields = {
+        "snapshot_hash": snapshot_hash,
+        "model": app_settings.GROQ_REASONING_MODEL,
+        "prompt_version": PROMPT_VERSION,
+    }
+    await run_in_threadpool(_append_reasoning_audit, investigation_id, "attempt", audit_fields)
+    started_at = time.monotonic()
     result = await _reasoning_service.reason(snapshot)
-
-    _latency_ms = int((_time.monotonic() - _start) * 1000)
+    latency_ms = int((time.monotonic() - started_at) * 1000)
 
     if isinstance(result, ReasoningUnavailable):
-        # Audit: log failure
-        audit.log_reasoning_failure(
-            failure_category=result.category.value,
-            reason=result.reason,
-            model=app_settings.GROQ_REASONING_MODEL,
-            latency_ms=_latency_ms,
-        )
+        await run_in_threadpool(_append_reasoning_audit, investigation_id, "failure", {
+            "failure_category": result.category.value,
+            "reason": result.reason,
+            "model": app_settings.GROQ_REASONING_MODEL,
+            "latency_ms": latency_ms,
+        })
         return {
             "investigation_id": investigation_id,
             "reasoning_status": "unavailable",
@@ -1541,40 +1470,11 @@ async def request_reasoning(
             "correlation_id": result.request_correlation_id,
         }
 
-    # --- Build artifact with provenance ---
     artifact = _reasoning_service.build_artifact(result, snapshot_hash)
-
-    # Audit: log success
-    audit.log_reasoning_success(
-        snapshot_hash=snapshot_hash,
-        model=app_settings.GROQ_REASONING_MODEL,
-        prompt_version=PROMPT_VERSION,
-        latency_ms=_latency_ms,
-    )
-
-    # --- Persist audit records (best-effort) ---
-    try:
-        from app.repositories.db import SessionLocal as _SL
-        from app.repositories.historical_repository import HistoricalRepository as _HR
-        from app.repositories.models import AuditRecordModel
-        with _SL() as _session:
-            for record in audit.records:
-                if not _session.execute(
-                    __import__("sqlalchemy").select(AuditRecordModel).where(
-                        AuditRecordModel.hash_self == record.hash_self
-                    )
-                ).scalar_one_or_none():
-                    _session.add(AuditRecordModel(
-                        hash_self=record.hash_self,
-                        hash_prev=record.hash_prev,
-                        case_id=record.case_id,
-                        step=record.step,
-                        raw_json=record.model_dump(mode="json"),
-                        timestamp=record.timestamp,
-                    ))
-            _session.commit()
-    except Exception as _audit_exc:
-        logger.warning("Reasoning audit persistence failed (non-fatal): %s", type(_audit_exc).__name__)
+    await run_in_threadpool(_append_reasoning_audit, investigation_id, "success", {
+        **audit_fields,
+        "latency_ms": latency_ms,
+    })
 
     artifact_response = {
         "source_type": artifact.source_type,
@@ -1591,3 +1491,32 @@ async def request_reasoning(
         "reasoning_result": result.model_dump(mode="json"),
         "artifact": artifact_response,
     }
+
+
+def _append_reasoning_audit(case_id: str, event: str, fields: dict) -> None:
+    from app.contracts.audit import AuditRecord
+    from app.models.schema import AuditRecordModel, CaseModel
+    from app.repositories.db import SessionLocal
+    from app.services.investigation.audit_logger import AuditLogger
+
+    with SessionLocal.begin() as session:
+        if session.get_bind().dialect.name == "sqlite":
+            session.execute(text("BEGIN IMMEDIATE"))
+        if session.get(CaseModel, case_id, with_for_update=True) is None:
+            raise HTTPException(404, "Investigation not found")
+        previous = session.scalar(
+            select(AuditRecordModel).where(AuditRecordModel.case_id == case_id)
+            .order_by(AuditRecordModel.step.desc()).limit(1)
+        )
+        tail = AuditRecord.model_validate(previous.raw_json) if previous else None
+        audit = AuditLogger(case_id, previous=tail)
+        if event == "attempt":
+            record = audit.log_reasoning_attempt(**fields)
+        elif event == "success":
+            record = audit.log_reasoning_success(**fields)
+        else:
+            record = audit.log_reasoning_failure(**fields)
+        session.add(AuditRecordModel(
+            hash_self=record.hash_self, hash_prev=record.hash_prev, case_id=record.case_id, step=record.step,
+            raw_json=record.model_dump(mode="json"), timestamp=record.timestamp,
+        ))

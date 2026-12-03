@@ -1,9 +1,7 @@
-import os
-import sys
 import uuid
 import time
 import re
-from typing import List, Optional, Tuple
+from typing import List, Optional
 
 
 
@@ -27,9 +25,6 @@ class NLPModelAdapter(BaseModelAdapter):
         self.is_loaded = False
         
     def load_model(self):
-        # Allow the legacy module to init
-        local_model_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", "ml_models", "lightclassifier"))
-        os.environ["M2_MODEL_PATH"] = local_model_path
         try:
             self.classifier = M2IntentClassifier()
             # If the model fails to load in the backend, it will set _MODEL_AVAILABLE to False
@@ -76,12 +71,14 @@ class NLPModelAdapter(BaseModelAdapter):
         self.record_latency(latency)
 
         # 3. Model Output -> ML_SIGNAL
-        case_id = package.case_id or "unknown"
+        case_id = package.case_id or package.package_id
         status = result.get("status")
         intent_label = result.get("intent_label", "UNKNOWN")
         confidence = float(result.get("intent_confidence", 0.0))
         
-        if status == "success" and intent_label != "UNKNOWN":
+        if status == "success" and result.get("intent_source") == "deterministic":
+            evidence.append(self._create_heuristic(case_id, "intent", intent_label, confidence, EvidenceCategory.CONTENT))
+        elif status == "success" and intent_label != "UNKNOWN":
             pred = Prediction(
                 model_name=self.model_name,
                 model_version=self.model_version,
@@ -99,7 +96,8 @@ class NLPModelAdapter(BaseModelAdapter):
                 case_id, 
                 key="intent", 
                 related_entity=intent_label, 
-                calibration_status=result.get("calibration_status", "calibrated")
+                value=pred.label,
+                calibration_status=result.get("calibration_status", "uncalibrated")
             )
             # Preserve the detected language with the inference itself so an
             # analyst can audit which language context reached M2.
@@ -163,7 +161,7 @@ class NLPModelAdapter(BaseModelAdapter):
         try:
             return self.analyze(package, parsed_text), "ML", None
         except ModelFailureError as exc:
-            case_id = package.case_id or "unknown"
+            case_id = package.case_id or package.package_id
             text = parsed_text.casefold()
             terms = ("urgent", "immediately", "wire transfer", "payment", "verify your", "password", "invoice")
             hits = sorted({term for term in terms if term in text})

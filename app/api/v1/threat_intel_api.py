@@ -1,174 +1,113 @@
-"""
-api/v1/threat_intel_api.py
+"""Look up an indicator against configured defensive reputation providers."""
 
-On-demand threat intelligence enrichment for a single indicator.
-
-Providers:
-    - VirusTotal (URLs, domains, IPs, hashes)
-    - AbuseIPDB (IPs)
-    - URLHaus (URLs)
-
-All providers are optional — missing config = gracefully omitted.
-The response always returns a valid structure, even if all providers fail.
-"""
-
-from __future__ import annotations
-
+import asyncio
+import ipaddress
 import logging
 import re
-from typing import Optional
+from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel, Field
 
 from app.api.auth import verify_api_key_or_jwt
+from app.contracts.ioc import IOCType
+from app.contracts.provider_result import ProviderResult
+from app.contracts.threat_intel import ThreatIntelVerdict
+from app.core.config import settings
+from app.services.intelligence.ip_intel import AbuseIPDBAdapter
+from app.services.intelligence.threat_intel import VirusTotalAdapter
 
 logger = logging.getLogger(__name__)
-router = APIRouter()
+router = APIRouter(dependencies=[Depends(verify_api_key_or_jwt)])
+
+HASH_TYPE = {32: IOCType.HASH_MD5, 40: IOCType.HASH_SHA1, 64: IOCType.HASH_SHA256}
+PRIORITY = {
+    ThreatIntelVerdict.MALICIOUS: 3, ThreatIntelVerdict.SUSPICIOUS: 2,
+    ThreatIntelVerdict.CLEAN: 1, ThreatIntelVerdict.UNKNOWN: 0,
+}
 
 
-def _classify_indicator(indicator: str) -> str:
-    """Classify indicator type: IP | DOMAIN | URL | HASH | UNKNOWN"""
-    if indicator.startswith("http://") or indicator.startswith("https://"):
-        return "URL"
-    if re.match(r"^\d{1,3}(\.\d{1,3}){3}$", indicator):
-        return "IP"
-    if re.match(r"^[a-fA-F0-9]{32,64}$", indicator):
-        return "HASH"
-    if re.match(r"^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$", indicator) and "." in indicator:
-        return "DOMAIN"
-    return "UNKNOWN"
+class IndicatorLookup(BaseModel):
+    indicator: str = Field(min_length=1, max_length=2048)
 
 
-@router.get(
-    "/{indicator:path}",
-    summary="Enrich a threat indicator with external threat intelligence",
-    description=(
-        "Look up an indicator (IP, domain, URL, or hash) against configured TI providers. "
-        "Providers: VirusTotal, AbuseIPDB, URLHaus. "
-        "Provider failures are handled gracefully — partial results are returned. "
-        "Requires authentication (JWT or API key)."
-    ),
-)
-async def enrich_indicator(
-    indicator: str,
-    request: Request,
-    auth=Depends(verify_api_key_or_jwt),
-):
-    """
-    Enrich a threat indicator with real-time TI lookups.
+class Enrichment(BaseModel):
+    indicator: str
+    indicator_type: Literal["URL", "DOMAIN", "IP", "HASH"]
+    verdict: ThreatIntelVerdict = ThreatIntelVerdict.UNKNOWN
+    confidence: float = 0.0
+    risk_score: float = 0.0
+    sources: list[str] = Field(default_factory=list)
+    tags: list[str] = Field(default_factory=list)
+    providers: dict[str, ProviderResult | dict[str, str]] = Field(default_factory=dict)
+    note: str
 
-    This endpoint hits external APIs — results are NOT cached (v1).
-    Rate limits and API key configuration are enforced via settings.
-    """
-    from app.core.config import settings
 
+def classify(indicator: str) -> IOCType:
+    if indicator.lower().startswith(("http://", "https://")):
+        return IOCType.URL
+    try:
+        ipaddress.ip_address(indicator)
+    except ValueError:
+        pass
+    else:
+        return IOCType.IP
+    if len(indicator) in HASH_TYPE and re.fullmatch(r"[a-fA-F0-9]+", indicator):
+        return HASH_TYPE[len(indicator)]
+    if len(indicator) <= 253 and re.fullmatch(r"(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}", indicator):
+        return IOCType.DOMAIN
+    raise HTTPException(422, "Enter an HTTP URL, valid IP, domain or file hash")
+
+
+async def enrich(indicator: str) -> Enrichment:
     indicator = indicator.strip()
-    if not indicator:
-        raise HTTPException(status_code=400, detail="Indicator is required")
-
     if len(indicator) > 2048:
-        raise HTTPException(status_code=400, detail="Indicator too long")
+        raise HTTPException(422, "Indicator is too long")
+    kind = classify(indicator)
+    response = Enrichment(
+        indicator=indicator, indicator_type="HASH" if kind.name.startswith("HASH") else kind.value,
+        note="Configure a reputation provider to check this indicator.",
+    )
+    queries = {}
+    if settings.VIRUSTOTAL_API_KEY:
+        virus_total = VirusTotalAdapter()
+        if kind.name.startswith("HASH"):
+            queries["VirusTotal"] = virus_total.lookup_hash(indicator.lower(), kind)
+        else:
+            lookup = {IOCType.URL: virus_total.lookup_url, IOCType.IP: virus_total.lookup_ip,
+                      IOCType.DOMAIN: virus_total.lookup_domain}[kind]
+            queries["VirusTotal"] = lookup(indicator)
+    if settings.ABUSEIPDB_API_KEY and kind == IOCType.IP:
+        queries["AbuseIPDB"] = AbuseIPDBAdapter().lookup_ip(indicator)
+    if not queries:
+        return response
 
-    indicator_type = _classify_indicator(indicator)
-    enrichment = {
-        "indicator": indicator,
-        "indicator_type": indicator_type,
-        "verdict": "UNKNOWN",
-        "confidence": 0.0,
-        "risk_score": 0.0,
-        "sources": [],
-        "tags": [],
-        "last_seen": None,
-        "first_seen": None,
-        "malicious_votes": 0,
-        "harmless_votes": 0,
-        "providers": {},
-    }
+    results = await asyncio.gather(*queries.values(), return_exceptions=True)
+    for provider, result in zip(queries, results, strict=True):
+        if not isinstance(result, ProviderResult):
+            logger.info("Enrichment unavailable provider=%s error_type=%s", provider, type(result).__name__)
+            response.providers[provider] = {"error": "PROVIDER_UNAVAILABLE"}
+            continue
+        response.providers[provider] = result
+        response.sources.append(provider)
+        verdict = result.verdict or ThreatIntelVerdict.UNKNOWN
+        if PRIORITY.get(verdict, 0) > PRIORITY.get(response.verdict, 0):
+            response.verdict = verdict
 
-    # VirusTotal (Assuming not configured or file doesn't exist, will fail gracefully)
-    if getattr(settings, "VIRUSTOTAL_API_KEY", None):
-        try:
-            from app.services.feeds.virustotal import VirusTotalClient
-            vt = VirusTotalClient(api_key=settings.VIRUSTOTAL_API_KEY)
-            if indicator_type == "IP":
-                result = await vt.lookup_ip(indicator)
-            elif indicator_type == "DOMAIN":
-                result = await vt.lookup_domain(indicator)
-            elif indicator_type == "URL":
-                result = await vt.lookup_url(indicator)
-            else:
-                result = None
-            if result:
-                enrichment["providers"]["virustotal"] = result
-                enrichment["sources"].append("VIRUSTOTAL")
-                # Extract standardized fields if available
-                stats = result.get("last_analysis_stats", {})
-                enrichment["malicious_votes"] = stats.get("malicious", 0)
-                enrichment["harmless_votes"] = stats.get("harmless", 0)
-                total = sum(stats.values()) or 1
-                malicious_ratio = enrichment["malicious_votes"] / total
-                if malicious_ratio > 0.3:
-                    enrichment["verdict"] = "MALICIOUS"
-                    enrichment["confidence"] = malicious_ratio
-                    enrichment["risk_score"] = round(malicious_ratio * 100, 1)
-                elif malicious_ratio > 0.05:
-                    enrichment["verdict"] = "SUSPICIOUS"
-                    enrichment["confidence"] = malicious_ratio
-                    enrichment["risk_score"] = round(malicious_ratio * 50, 1)
-                else:
-                    enrichment["verdict"] = "BENIGN"
-        except Exception as exc:
-            logger.warning("VirusTotal lookup failed for %s: %s", indicator, exc)
-            enrichment["providers"]["virustotal"] = {"error": str(exc)}
+    if not response.sources:
+        response.note = "Configured reputation providers were unavailable."
+    elif response.verdict == ThreatIntelVerdict.UNKNOWN:
+        response.note = "The providers returned no reputation verdict."
+    else:
+        response.note = "Reputation reported by the configured providers."
+    return response
 
-    # AbuseIPDB (IPs only) (Assuming not configured, gracefully handle)
-    if getattr(settings, "ABUSEIPDB_API_KEY", None) and indicator_type == "IP":
-        try:
-            from app.services.feeds.abuseipdb import AbuseIPDBClient
-            abuse = AbuseIPDBClient(api_key=settings.ABUSEIPDB_API_KEY)
-            result = await abuse.lookup_ip(indicator)
-            if result:
-                enrichment["providers"]["abuseipdb"] = result
-                enrichment["sources"].append("ABUSEIPDB")
-                abuse_score = result.get("abuseConfidenceScore", 0)
-                if abuse_score > 80:
-                    enrichment["verdict"] = "MALICIOUS"
-                    enrichment["risk_score"] = max(enrichment["risk_score"], abuse_score)
-                elif abuse_score > 30:
-                    if enrichment["verdict"] != "MALICIOUS":
-                        enrichment["verdict"] = "SUSPICIOUS"
-                    enrichment["risk_score"] = max(enrichment["risk_score"], abuse_score)
-        except Exception as exc:
-            logger.warning("AbuseIPDB lookup failed for %s: %s", indicator, exc)
-            enrichment["providers"]["abuseipdb"] = {"error": str(exc)}
 
-    # URLHaus (URLs/domains)
-    if indicator_type in ("URL", "DOMAIN"):
-        try:
-            from app.services.feeds.urlhaus import get_urlhaus_record
-            record = get_urlhaus_record(indicator)
-            if record:
-                # Map URLhausRecord to dictionary format as expected by API
-                result = {
-                    "id": record.id,
-                    "url": record.url,
-                    "query_status": "is_host",
-                    "urls_count": 1,
-                    "threat": record.threat,
-                    "tags": record.tags,
-                    "date_added": record.date_added
-                }
-                enrichment["providers"]["urlhaus"] = result
-                enrichment["sources"].append("URLHAUS")
-                enrichment["verdict"] = "MALICIOUS"
-                enrichment["risk_score"] = max(enrichment["risk_score"], 85.0)
-                enrichment["tags"].extend(record.tags or [])
-        except Exception as exc:
-            logger.warning("URLHaus lookup failed for %s: %s", indicator, exc)
-            enrichment["providers"]["urlhaus"] = {"error": str(exc)}
+@router.post("/lookup", response_model=Enrichment)
+async def lookup(body: IndicatorLookup) -> Enrichment:
+    return await enrich(body.indicator)
 
-    # If no providers ran, set a note
-    if not enrichment["sources"]:
-        enrichment["note"] = "No TI providers configured or all lookups failed."
 
-    return enrichment
+@router.get("/{indicator:path}", response_model=Enrichment, deprecated=True)
+async def enrich_indicator(indicator: str) -> Enrichment:
+    return await enrich(indicator)
