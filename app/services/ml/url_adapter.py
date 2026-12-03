@@ -11,6 +11,10 @@ from app.contracts.url_canonical import URLCanonical
 from .base import BaseModelAdapter, ModelFailureError
 
 
+class URLModelUnavailableError(ModelFailureError):
+    """The URL model bundle could not be loaded."""
+
+
 class URLModelAdapter(BaseModelAdapter):
     def __init__(self):
         super().__init__(
@@ -25,11 +29,11 @@ class URLModelAdapter(BaseModelAdapter):
     def load_model(self):
         try:
             self.inference = M4LightUrlNetInference()
-            if not self.inference.is_available():
-                raise ModelFailureError("URL model unavailable: compatible ONNX weights and tokenizer are required")
-            self.is_loaded = True
         except Exception as e:
             raise ModelFailureError(f"M4 load failed: {str(e)}")
+        if not self.inference.is_available():
+            raise URLModelUnavailableError("URL classifier unavailable. A compatible M4 model and tokenizer are required.")
+        self.is_loaded = True
             
     def analyze(self, canonical_url: URLCanonical | str, case_id: str) -> Optional[EvidenceItem]:
         if not self.is_loaded:

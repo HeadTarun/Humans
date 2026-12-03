@@ -65,11 +65,8 @@ async def run(node: str, vite: Path) -> int:
             raise RuntimeError("The API stopped during startup. Check the server log above.")
 
         async with httpx.AsyncClient(trust_env=False, timeout=3) as http:
-            for path in ("/health", "/readyz"):
-                try:
-                    (await http.get(API_URL + path)).raise_for_status()
-                except httpx.HTTPError:
-                    raise RuntimeError(f"The API check at {path} failed. Check the server log above.") from None
+            (await http.get(API_URL + "/health")).raise_for_status()
+            readiness = (await http.get(API_URL + "/readyz")).raise_for_status().json()
 
             gmail_ready = app.state.gmail is not None
             frontend = subprocess.Popen(
@@ -85,7 +82,7 @@ async def run(node: str, vite: Path) -> int:
                 if frontend.poll() is not None or backend.done():
                     raise RuntimeError("A service stopped during startup. Check the log above.")
                 try:
-                    if (await http.get(WEB_URL + "/login")).is_success:
+                    if (await http.get(WEB_URL + "/")).is_success:
                         break
                 except httpx.TransportError:
                     pass
@@ -93,7 +90,14 @@ async def run(node: str, vite: Path) -> int:
             else:
                 raise RuntimeError("The workstation did not start. Check the Vite log above.")
 
-        print(f"\nASHielder is ready at {WEB_URL}/login", flush=True)
+        print(f"\nASHielder is ready at {WEB_URL}/", flush=True)
+        print(f"Direct sign-in: {WEB_URL}/login", flush=True)
+        models = readiness["models"]
+        print(
+            f"ML coverage: message classifier {'ready' if models['M2IntentClassifier'] else 'unavailable'}, "
+            f"URL classifier {'ready' if models['M4LightUrlNetInference'] else 'unavailable'}",
+            flush=True,
+        )
         print(f"Gmail: {'ready to connect' if gmail_ready else 'needs configuration'}", flush=True)
         print(f"Groq: {'configured' if settings.REASONING_ENABLED else 'needs configuration'}", flush=True)
         print("Press Ctrl+C to stop both services.", flush=True)
@@ -130,7 +134,7 @@ def main() -> int:
         return asyncio.run(run(node, vite))
     except KeyboardInterrupt:
         return 0
-    except RuntimeError as error:
+    except (RuntimeError, httpx.HTTPError) as error:
         print(f"ASHielder: {error}", flush=True)
         return 1
 

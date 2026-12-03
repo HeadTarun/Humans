@@ -449,14 +449,14 @@ async def run_adaptive_loop(
 
         # 9. Normalise results, classify success vs failure, count external usage
         new_evidence: list[EvidenceItem] = []
-        failed_reasons: list[str] = []
+        failed_reasons: dict[str, None] = {}
         external_used = 0
         for res in results:
             items, error = _normalise_execution_result(res, state.case_id, tool_def, normaliser)
             if error is None and any(item.case_id != state.case_id for item in items):
                 error = "The tool returned evidence for a different case"
             if error is not None:
-                failed_reasons.append(error)
+                failed_reasons[error] = None
             else:
                 new_evidence.extend(items)
             if isinstance(res, ToolExecutionResult):

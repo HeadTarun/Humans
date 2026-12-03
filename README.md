@@ -12,7 +12,7 @@ npm --prefix Ashielder-Forensic-Workstation ci
 .\demo.ps1
 ```
 
-Open [the workstation](http://127.0.0.1:3000/login). Each public signup creates a private workspace. The launcher uses SQLite and persists a local account backup and signing key under `backend/data` unless configured otherwise. Existing local accounts and cases stay in their current local database.
+Open [the workstation landing page](http://127.0.0.1:3000/) for the interactive sample investigation. Each public signup creates a private workspace. The launcher uses SQLite and persists a local account backup and signing key under `backend/data` unless configured otherwise. Existing local accounts and cases stay in their current local database.
 
 For the auxiliary parser UI, install Streamlit 1.57 or newer and Requests in the Python environment that runs it. Start the API first, then run `python -m streamlit run streamlit_app.py` from the workspace root. The parser accepts the same account as the workstation. Override `ASHIELDER_API_URL` if the API uses a different address. HTML is displayed as source text.
 
@@ -37,7 +37,7 @@ For Gmail in Compose, set `VITE_GMAIL_PILOT=true` in the workspace root `.env` a
 
 ### Environment settings
 
-The model weights in `backend/ml_models` are deployment artifacts outside Git. Include verified copies in the build context when making a release. `GET /readyz` reports whether each model is usable. The bundled URL ONNX currently expects 256 tokens and its tokenizer configuration declares 200. ASHielder excludes that mismatched pair from URL scoring. Replace both files with a matched, evaluated export and validate it against labeled benign and suspicious URLs before requiring both models in production.
+The model weights in `backend/ml_models` are deployment artifacts outside Git. Include verified copies in the build context when making a release. `GET /readyz` reports whether each model is usable. The bundled URL ONNX currently expects 256 tokens and its tokenizer configuration declares 200. ASHielder excludes that mismatched pair from URL scoring. Readiness and case reports identify unavailable model coverage. Replace both files with a matched, evaluated export and validate it against labeled benign and suspicious URLs before requiring both models in production.
 
 | Setting | Purpose |
 | --- | --- |

@@ -95,24 +95,26 @@ async def test_no_url_does_not_execute_url_ml():
     assert len(res.ml_signals) == 0
 
 @pytest.mark.asyncio
-async def test_url_ml_unavailable_fails_gracefully():
-    # Force the adapter to fail
-    engine = InvestigationDecisionEngine()
-    pkg = make_test_package(urls=["https://test.com"])
+async def test_url_ml_unavailable_records_one_case_gap(monkeypatch, caplog):
+    from app.services.ml import url_adapter
 
-    import app.services.tools.handlers.url_ml as url_mod
-    class MockFailingAdapter:
-        def analyze(self, url, case_id):
-            from app.services.ml.base import ModelFailureError
-            raise ModelFailureError("M4 model unavailable")
+    class UnavailableInference:
+        def is_available(self):
+            return False
 
-    original_adapter = url_mod.URLModelAdapter
-    try:
-        url_mod.URLModelAdapter = MockFailingAdapter
-        stage1 = await engine.run_stage1(pkg)
-        res = to_investigation_result(stage1)
+    monkeypatch.setattr(url_adapter, "M4LightUrlNetInference", UnavailableInference)
+    package = make_test_package(urls=[
+        "https://one.example/login",
+        "https://two.example/verify",
+        "https://three.example/account",
+    ])
+    stage = await InvestigationDecisionEngine().run_stage1(
+        package, allowed_tools=frozenset({"header_parse", "deterministic_heuristics", "url_ml"}),
+    )
+    result = to_investigation_result(stage)
 
-        assert len(res.ml_signals) == 0
-        assert res.verdict != Verdict.BENIGN
-    finally:
-        url_mod.URLModelAdapter = original_adapter
+    assert "url_ml" in result.tools_failed
+    assert not result.ml_signals
+    assert result.verdict != Verdict.BENIGN
+    assert sum("URL classifier unavailable" in item for item in result.missing_evidence) == 1
+    assert "URL ML failed" not in caplog.text

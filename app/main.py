@@ -70,7 +70,7 @@ async def lifespan(app: FastAPI):
             m4.predict_risk("http://example.com/warmup")
             logger.info("M4LightUrlNetInference warm-up complete.")
         else:
-            logger.warning("M4LightUrlNetInference runtime unavailable.")
+            logger.warning("M4 URL classifier unavailable. Investigations continue with the other evidence checks.")
     except Exception as exc:
         logger.error(f"ML model initialization failed: {exc}", exc_info=True)
 
