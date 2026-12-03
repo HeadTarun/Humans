@@ -35,6 +35,7 @@ jobs:
           POSTGRES_PASSWORD: ci-only-postgres-password
         run: |
           printf 'JWT_SECRET_KEY=ci-only-signing-key-for-forensic-regressions\n' > .env
+          docker compose pull db || docker compose pull db
           docker compose up --build --wait --wait-timeout 120 backend
           docker compose exec -T backend alembic current --check-heads
       - if: failure()
